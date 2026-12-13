@@ -31,7 +31,7 @@ RUN pnpm deploy --filter=. --prod --legacy /tmp/prod-deps
 FROM base AS runner
 
 # 安装 su-exec，用于在 entrypoint 中降权运行
-RUN apk add --no-cache su-exec
+RUN apk add --no-cache su-exec fontconfig font-wqy-zenhei
 
 # 创建非 root 用户
 RUN addgroup -g 1001 -S nodejs && adduser -u 1001 -S nextjs -G nodejs
@@ -61,6 +61,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/server.js ./server.js
 # 自定义 server.js 在运行时会 require('./src/lib/tv-remote-hub.js')。
 # Next standalone 只会追踪 Next 应用入口，不会自动包含自定义服务器额外 require 的源文件，
 # 因此需要显式复制该运行时模块，避免生产镜像启动时报 Cannot find module。
+COPY --from=builder --chown=nextjs:nodejs /app/src/lib/private-rooms.js ./src/lib/private-rooms.js
 COPY --from=builder --chown=nextjs:nodejs /app/src/lib/tv-remote-hub.js ./src/lib/tv-remote-hub.js
 # 从构建器中复制 public 和 .next/static 目录
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public

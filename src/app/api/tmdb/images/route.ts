@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { getTMDBImages } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -36,7 +37,7 @@ export async function GET(request: NextRequest) {
     }
 
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -95,10 +96,9 @@ export async function GET(request: NextRequest) {
       totalPages,
       list,
     });
-  } catch (error) {
-    console.error('TMDB图片信息获取失败:', error);
+  } catch {
     return NextResponse.json(
-      { error: '获取图片信息失败', details: (error as Error).message },
+      { error: '获取图片信息失败' },
       { status: 500 }
     );
   }

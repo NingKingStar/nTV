@@ -44,7 +44,6 @@ const runtimeEnvKeys = [
   'UPSTASH_TOKEN',
   'TURSO_URL',
   'TURSO_TOKEN',
-  'TMDB_API_KEY',
   'TMDB_IMAGE_DOMAIN',
   'NEXT_PUBLIC_SITE_NAME',
   'ANNOUNCEMENT',
@@ -113,7 +112,7 @@ function getMiddlewareMatcherSources() {
   try {
     const code = readFileSync(edgeFunctionPath, 'utf8');
     // compiled form: matcher:["/((?!...).*)"] or matcher:["..."]
-    const matcherArrayMatch = code.match(/matcher:\s*(\[(?:[^\[\]"']|"[^"]*"|'[^']*')*\])/);
+    const matcherArrayMatch = code.match(/matcher:\s*(\[(?:[^[\]"']|"[^"]*"|'[^']*')*\])/);
     if (matcherArrayMatch) {
       try {
         const parsed = JSON.parse(matcherArrayMatch[1].replace(/'/g, '"'));
@@ -173,7 +172,7 @@ function extractSkipPathsFromMatcherSource(matcherSource) {
   const skipPaths = new Set();
 
   // Negative-lookahead exclusion list inside /((?!... ).*)
-  const negativeLookahead = matcherSource.match(/\(\?\!([^)]+)\)/);
+  const negativeLookahead = matcherSource.match(/\(\?!([^)]+)\)/);
   if (negativeLookahead) {
     for (const part of negativeLookahead[1].split('|')) {
       const token = part.trim();
@@ -261,7 +260,7 @@ function replaceEnvLiterals(code, envLiteral) {
   let replaced = 0;
   const needle = 'env: {';
 
-  while (true) {
+  for (;;) {
     const start = code.indexOf(needle, cursor);
     if (start === -1) {
       output += code.slice(cursor);

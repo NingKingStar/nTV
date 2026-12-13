@@ -1,12 +1,9 @@
 /** @jest-environment node */
 
+import { NextRequest } from 'next/server';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { NextRequest } from 'next/server';
 
-import { GET as accountFeed } from '@/app/api/home-hero/account/route';
-import { GET as resolvePlay } from '@/app/api/home-hero/play/route';
-import { GET as publicFeed } from '@/app/api/home-hero/route';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { ApiSite, getAvailableApiSites, getConfig } from '@/lib/config';
 import { db } from '@/lib/db';
@@ -15,6 +12,14 @@ import { heroDir, readHero } from '@/lib/home-hero';
 import { refreshHeroChart } from '@/lib/home-hero-ranking';
 import { publicWorkId } from '@/lib/public-work';
 
+import { GET as accountFeed } from '@/app/api/home-hero/account/route';
+import { GET as resolvePlay } from '@/app/api/home-hero/play/route';
+import { GET as publicFeed } from '@/app/api/home-hero/route';
+
+jest.mock('server-only', () => ({}));
+jest.mock('@/lib/hero-lettering', () => ({
+  letteredCover: async () => '/api/home-hero/image/' + 'a'.repeat(64),
+}));
 jest.mock('next/server', () => {
   const { runInThisContext } = jest.requireActual('node:vm');
   Object.assign(
@@ -237,9 +242,9 @@ it('publishes six balanced shared public works in order and preserves account-on
       work_id: publicWorkId(item.title, year),
       source: '',
       year,
-      image_fit: 'poster',
+      image_fit: 'backdrop',
       cover_url: expect.stringMatching(
-        /^https:\/\/covers\.invalid\/\d+\.webp$/
+        /^https:\/\/next\.fixture\.invalid\/api\/home-hero\/image\/[a-f0-9]{64}$/
       ),
     });
     expect(Object.keys(item).sort()).toEqual([
@@ -352,10 +357,5 @@ it('bounds upstream concurrency and deadline, including slow bodies', async () =
   expect({ active, peak }).toEqual({ active: 0, peak: 8 });
   expect(count).toBeLessThan(40);
   expect(elapsed).toBeLessThan(14500);
-  console.info(
-    'Slow-body fixture: elapsed=%d ms, upstreams=%d, peak=%d',
-    elapsed,
-    count,
-    peak
-  );
+
 }, 16000);

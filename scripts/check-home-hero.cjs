@@ -1,7 +1,7 @@
 /* eslint-disable no-console, @typescript-eslint/no-var-requires */
 'use strict';
 
-// Run from a clean checkout. Only upstream inputs are simulated. The server
+// Run from a clean worktree. Only upstream inputs are simulated. The server
 // child runs Next's real Redis, admin, cron, shared feed and playback routes.
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -16,7 +16,7 @@ const sharp = require('sharp');
 const host = '127.0.0.1';
 const base = 'http://127.0.0.1:18474';
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const works = ['Movie A', 'Movie B', 'Series A', 'Series B', 'Anime A', 'Anime B'].map((title, i) => ({
+const works = ['月下的航线', 'Movie B', 'Series A', 'Series B', 'Anime A', 'Anime B'].map((title, i) => ({
   title,
   id: String(i + 1),
   year: '2026',
@@ -45,11 +45,16 @@ function startNext() {
     return fetchLocal(input, init);
   };
   require('node:dns/promises').Resolver.prototype.resolve4 = async (name) => {
-    assert.ok(name.endsWith('.invalid'));
+    assert.ok(name.endsWith('.invalid') || name === 'image.tmdb.org');
     return [mockAddress];
   };
   const https = require('node:https');
-  https.get = (options, receive) => {
+  https.get = function(options, receive) {
+    if (options instanceof URL && options.hostname==='api.themoviedb.org') {
+      assert.ok(options.searchParams.get('api_key')===process.env.FIXTURE_EXPECTED_KEY);
+      options.searchParams.delete('api_key');
+      return http.get(upstream+options.pathname+options.search,arguments[2]);
+    }
     assert.equal(options.hostname, mockAddress);
     assert.equal(options.headers.Host, options.servername);
     assert.equal(options.rejectUnauthorized, true);
@@ -59,13 +64,15 @@ function startNext() {
       receive
     );
   };
-  return require('next/dist/server/lib/start-server').startServer({
-    dir: process.cwd(),
-    isDev: true,
-    hostname: host,
-    port: 18474,
-    allowRetry: false,
-  });
+  process.env.HOSTNAME=host;
+  process.env.NTV_BIND_ADDRESS=host;
+  process.env.PORT='18474';
+  if(process.env.NTV_TEST_DIST) {
+    process.env.NODE_ENV='production';
+    process.chdir(process.env.NTV_TEST_DIST);
+    require(path.resolve('server.js'));
+  } else require('../server.js');
+  return Promise.resolve();
 }
 
 function listen(server, port = 0) {
@@ -86,7 +93,7 @@ async function run() {
   const [, , redis, media, mode] = process.argv;
   assert.ok(
     redis && media,
-    'node scripts/check-home-hero.cjs <redis-server> <synthetic HLS directory> [--serve]'
+    'node scripts/check-home-hero.cjs <redis-server> <synthetic HLS directory> [--serve|--no-hosts|--mounted|--stored|--closed|--stale-flag]'
   );
   assert.ok(fs.existsSync(path.join(media, 'index.m3u8')));
   assert.equal(process.cwd(), path.resolve(__dirname, '..'));
@@ -125,6 +132,13 @@ async function run() {
     throw Error('Readiness timeout');
   }
   const requests = [];
+  const dotted = Array.from({length:25},(_,i)=>'licensed.vod-'+String(i+1).padStart(2,'0')+'.test');
+  const markers = Array.from({length:3},()=>randomBytes(16).toString('hex'));
+  const [legacy, runtime, mounted] = markers;
+  const expectedKey = mode === '--stored' ? legacy : mode === '--mounted' ? mounted : runtime;
+  const traffic = [];
+  const rawLogs = [[],[]];
+  const clean = (value,label) => assert.ok(!markers.some(m => value.includes(m)), 'Marker leaked in ' + label);
   let state = 'normal';
   let origin;
   const inputs = http.createServer(async (req, res) => {
@@ -133,6 +147,29 @@ async function run() {
     requests.push(route);
     const json = (data) =>
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
+    if (route === '/3/search/multi') {
+      const supplied = url.searchParams.get('api_key');
+      traffic.push(supplied === expectedKey);
+      switch (url.searchParams.get('query')) {
+        case 'fixture-failure': return res.writeHead(503, supplied).end(supplied);
+        case 'fixture-echo': return json({results:[{media_type:'movie',title:supplied}]});
+        case 'fixture-redirect': return res.writeHead(302,{Location:origin+'/3/search/multi?query=fixture-ok'}).end();
+        default: return json({results:[]});
+      }
+    }
+    if(route.startsWith('/3/search/')) {
+      const row=works.find(w=>w.title===url.searchParams.get('query'));
+      return json({results:row && state==='tmdb' ? [{id:Number(row.id),title:row.title,
+        release_date:row.id==='2'?'2010-01-01':'2026-01-01',backdrop_path:'/neutral.jpg'}]:[]});
+    }
+    if(route.startsWith('/3/') && route.endsWith('/images')) return json({
+      backdrops:[{file_path:'/neutral.jpg',iso_639_1:null,width:1920},
+        {file_path:'/chinese.jpg',iso_639_1:'zh',width:1280}],
+      posters:[{file_path:'/portrait.jpg',iso_639_1:'zh',width:780}]});
+    if(route.startsWith('/art/image.tmdb.org/')){
+      const image=await sharp({create:{width:160,height:90,channels:3,background:'#075985'}}).png().toBuffer();
+      return res.writeHead(200,{'Content-Type':'image/png'}).end(image);
+    }
     if (route === '/j/search_subjects')
       return json({ subjects: works.filter((row) => row.type === url.searchParams.get('type')) });
     if (route.endsWith('/recommend'))
@@ -154,7 +191,7 @@ async function run() {
           vod_year: key === 'wrong' ? '2015' : year,
           vod_pic:
             'https://' +
-            (key === 'first' ? (id === '2' ? 'bad.invalid' : 'deny.invalid') : key + '.invalid') +
+            (key === 'first' ? (id === '2' ? 'bad.invalid' : 'deny.invalid') : key === dotted[0] ? 'backup.invalid' : key + '.invalid') +
             '/' +
             id,
           type_id: '1',
@@ -209,7 +246,7 @@ async function run() {
         })
     );
 
-    const sources = ['disabled', 'private', 'wrong', 'first', 'backup'];
+    const sources = ['disabled', 'private', 'wrong', 'first', 'backup', ...dotted];
     Object.assign(env, {
       FIXTURE_ORIGIN: origin,
       USERNAME: username,
@@ -219,28 +256,35 @@ async function run() {
       REDIS_URL: 'redis://:' + redisPass + '@' + host + ':' + redisPort + '/0',
       CONFIG_SUBSCRIPTION_URL: '',
       TELEGRAM_BOT_ENABLED: 'false',
-      WATCH_ROOM_ENABLED: 'false',
-      DESKTOP_GUEST_SOURCE_KEYS: 'disabled,wrong,first,backup',
+      WATCH_ROOM_ENABLED: String(mode !== '--closed'),
+      NTV_PRIVATE_ROOMS: String(!['--closed','--stale-flag'].includes(mode)),
+      WATCH_ROOM_SERVER_TYPE: 'internal',
+      ENABLE_TV_MODE: 'false',
+      DESKTOP_GUEST_SOURCE_KEYS: 'disabled,wrong,first,' + dotted[0],
+      TMDB_API_KEY: runtime,
+      TMDB_REVERSE_PROXY: origin,
+      FIXTURE_EXPECTED_KEY: expectedKey,
       HOME_HERO_DIR: hero,
       HOME_HERO_PUBLIC_ORIGIN: base,
       HOME_HERO_CC0_CATALOG: '0',
       HOME_HERO_IMAGE_HOSTS:
-        'deny.invalid,bad.invalid,backup.invalid,wrong.invalid,disabled.invalid,private.invalid,old.invalid',
+        'image.tmdb.org,deny.invalid,bad.invalid,backup.invalid,wrong.invalid,disabled.invalid,private.invalid,old.invalid',
       INIT_CONFIG: JSON.stringify({
         api_site: Object.fromEntries(sources.map((key) => [key, { name: key, api: origin + '/cms/' + key }])),
       }),
     });
+    if (mode === '--no-hosts') delete env.HOME_HERO_IMAGE_HOSTS;
+    if (mode === '--stored') delete env.TMDB_API_KEY;
+    if (mode === '--mounted') {
+      env.TMDB_API_KEY_FILE = path.join(work,'mounted');
+      fs.writeFileSync(env.TMDB_API_KEY_FILE, mounted + '\n', {mode: 0o600});
+    }
+    if(process.env.NTV_TEST_DIST) env.NTV_TEST_DIST=path.resolve(process.env.NTV_TEST_DIST);
+    if(env.NTV_TEST_DIST && ['.env','.env.local','.env.production','.env.production.local'].some(file => fs.existsSync(path.join(env.NTV_TEST_DIST,file)))) throw Error('Use an isolated build without environment files');
     const next = start(process.execPath, [__filename, '--next'], { stdio: ['ignore', 'pipe', 'pipe'] });
-    for (const stream of [next.stdout, next.stderr])
-      stream.on('data', (chunk) =>
-        process.stdout.write(
-          chunk
-            .toString()
-            .replaceAll(cron, '[cron]')
-            .replaceAll(password, '[local]')
-            .replaceAll(redisPass, '[redis]')
-        )
-      );
+    [next.stdout, next.stderr].forEach((stream,index) => {
+      stream.on('data', chunk => rawLogs[index].push(chunk));
+    });
     const native = { 'User-Agent': 'MoonTVPlus App/0.8 NSH (Windows)', Accept: 'application/json' };
     const req = async (route, init = {}, expected = 200) => {
       const response = await fetch(base + route, {
@@ -250,6 +294,8 @@ async function run() {
         signal: AbortSignal.timeout(60000),
       });
       assert.equal(response.status, expected, route.replace(cron, '[cron]') + ' HTTP ' + response.status);
+      clean(JSON.stringify([...response.headers]), 'response headers');
+      clean(Buffer.from(await response.clone().arrayBuffer()),'response body');
       return response;
     };
     const feed = '/api/home-hero';
@@ -262,16 +308,51 @@ async function run() {
       .map((v) => v.split(';')[0])
       .join('; ');
     assert.ok(headers.cookie.includes('auth='));
+    if(['--closed','--stale-flag'].includes(mode)) {
+      assert.equal((await (await req('/api/server-config',{headers})).json()).WatchRoom.enabled,false);
+      await req('/api/private-room',{headers},404);
+      const handshake = await fetch(base+'/socket.io/?EIO=4&transport=polling',{headers,redirect:'manual'});
+      assert.ok([401,403,404].includes(handshake.status), 'Socket.IO must be unavailable when closed, HTTP '+handshake.status);
+      console.log('Closed mode denied a signed-in room ticket and Engine.IO handshake.');
+      return;
+    }
+    await req('/api/private-room',{},401);
+    await post('/api/admin/user',{action:'add',targetUsername:'fixture_viewer',targetPassword:password});
+    const viewerLogin=await post('/api/login',{username:'fixture_viewer',password});
+    const viewer={...headers,cookie:viewerLogin.headers.getSetCookie().map(v=>v.split(';')[0]).join('; ')};
+    await require('./check-private-config.cjs')({
+      req, post, headers, viewer, redis:env.REDIS_URL, legacy, origin, mode, clean, traffic,
+      production:!!env.NTV_TEST_DIST,
+    });
+    await require('./check-private-rooms.cjs')(base,req,headers,viewer,dotted);
     await post('/api/admin/source', { action: 'disable', key: 'disabled' });
     const admin = '/api/admin/home-hero';
     const config = await (await req(admin, { headers })).json();
-    assert.equal(config.tmdb, false);
+    assert.equal(config.tmdb, true);
     await post(admin, { revision: config.revision, items: [], autoFill: true, autoPublish: true });
     assert.deepEqual(await (await req(feed)).json(), []);
     const refresh = (status = 200) => req('/api/cron/' + cron + '?scope=hero', {}, status);
     requests.length = 0;
     const result = await (await refresh()).json();
     assert.equal(result.candidates, 6);
+    if (mode === '--no-hosts') {
+      const rows = await (await req(feed)).json();
+      assert.equal(rows.length, 6);
+      assert.equal(new Set(rows.map((r) => r.cover_url)).size, 6);
+      for (const row of rows) {
+        const url = new URL(row.cover_url);
+        assert.equal(url.origin, base);
+        assert.equal(row.image_fit, 'backdrop');
+        const image = await req(url.pathname);
+        const bytes = Buffer.from(await image.arrayBuffer());
+        const meta = await sharp(bytes).metadata();
+        assert.deepEqual([meta.width, meta.height, meta.format], [1280, 720, 'webp']);
+        assert.ok(url.pathname.endsWith(hash(bytes)));
+      }
+      assert.ok(!requests.some((p) => p.startsWith('/art/') || p.startsWith('/3/')));
+      console.log('No approved hosts. Zero TMDB metadata or image requests. Six unique local 1280x720 WebP title cards passed.');
+      return;
+    }
     assert.equal(requests.filter((p) => p.startsWith('/art/deny.invalid/')).length, 1);
     assert.ok(requests.includes('/art/bad.invalid/2'));
     assert.equal(requests.filter((p) => p.startsWith('/art/backup.invalid/')).length, 6);
@@ -279,7 +360,7 @@ async function run() {
     const chart = path.join(hero, 'chart.json');
     const original = fs.readFileSync(chart, 'utf8');
     const snapshot = JSON.parse(original);
-    assert.ok(snapshot.published.every((row) => row.source === 'backup'));
+    assert.ok(snapshot.published.every((row) => row.source === dotted[0]));
     requests.length = 0;
     await refresh();
     const items = await (await req(feed)).json();
@@ -319,14 +400,14 @@ async function run() {
       const play = feed + '/play?' + new URLSearchParams({ title, year, work_id });
       await req(play, {}, 401);
       const { options } = await (await req(play, { headers })).json();
-      const option = options.find((row) => row.source === 'backup');
+      const option = options.find((row) => row.source === dotted[0]);
       assert.deepEqual(option, {
-        source: 'backup',
+        source: dotted[0],
         id: works.find((row) => row.title === title).id,
         title,
         year,
       });
-      const detail = '/api/source-detail?source=backup&id=' + option.id;
+      const detail = '/api/source-detail?source=' + dotted[0] + '&id=' + option.id;
       await req(detail, {}, 401);
       const { episodes } = await (await req(detail, { headers })).json();
       assert.deepEqual(episodes, [origin + '/index.m3u8']);
@@ -339,6 +420,53 @@ async function run() {
     }
     console.log('6 guest resolver and detail denials, signed-in options, episodes, HLS and TS reads passed.');
 
+    if (process.env.NTV_NATIVE_ROOM_TEST) {
+      const test = start(process.env.NTV_NATIVE_ROOM_TEST,['--ignored','--exact','private_room_two_accounts'],{
+        env:{...env,APPDATA:work,LOCALAPPDATA:work,MOONTV_DATA_DIR:work,NTV_TEST_BASE:base,NTV_TEST_PASSWORD:password},stdio:'inherit'
+      });
+      assert.equal(await new Promise(resolve=>test.once('exit',resolve)),0);
+    }
+    await post('/api/admin/user',{action:'updateUserApis',targetUsername:'fixture_viewer',enabledApis:['wrong']});
+    const restricted=items[0];
+    const query=new URLSearchParams({title:restricted.title,year:restricted.year,work_id:restricted.work_id});
+    await req(feed+'/play?'+query,{headers:viewer},403);
+    await req('/api/source-detail?source=' + dotted[0] + '&id=1',{headers:viewer},400);
+    await req('/api/source-detail?source=' + dotted[0] + '&id=1',{headers});
+    await require('./check-private-rooms.cjs')(base,req,headers,viewer,dotted,true);
+    await post('/api/admin/user',{action:'ban',targetUsername:'fixture_viewer'});
+    const revoked=await fetch(base+'/api/private-room',{headers:viewer,redirect:'manual'});
+    assert.ok([401,403].includes(revoked.status));
+    console.log('Redis entitlement removal denied resolution and detail. Banned account denied room ticket.');
+    state='failed';
+    fs.writeFileSync(chart,JSON.stringify({...snapshot,day:'',publishedDay:'',published:[]}));
+    await refresh();
+    const lettered=await (await req(feed)).json();
+    assert.equal(lettered.length,6);
+    for(const item of lettered) {
+      const image=await req(new URL(item.cover_url).pathname);
+      const bytes=Buffer.from(await image.arrayBuffer());
+      const meta=await sharp(bytes).metadata();
+      assert.deepEqual([meta.width,meta.height],[1280,720]);
+      assert.equal(item.image_fit,'backdrop');
+    }
+    console.log('Lettered image:',lettered.find(row=>row.title===works[0].title).cover_url);
+    const generated=JSON.parse(fs.readFileSync(chart,'utf8'));
+    fs.writeFileSync(chart,JSON.stringify({...generated,day:'2000-01-01',publishedDay:'2000-01-01'}));
+    state='normal';
+    await refresh();
+    assert.deepEqual(await (await req(feed)).json(),items);
+    console.log('Generated six text covers on failure and restored licensed artwork on refresh.');
+    state='tmdb';
+    requests.length=0;
+    fs.writeFileSync(chart,JSON.stringify({...generated,day:'2000-01-01',publishedDay:'2000-01-01'}));
+    await refresh();
+    const matched=await (await req(feed)).json();
+    assert.equal(matched.filter(row=>row.image_fit==='backdrop').length,5);
+    assert.equal(matched.find(row=>row.title==='Movie B').image_fit,'poster');
+    assert.equal(requests.filter(p=>p==='/art/image.tmdb.org/t/p/w1280/chinese.jpg').length,5);
+    clean(fs.readFileSync(chart,'utf8'),'chart');
+    console.log('Simulated TMDB v3 matched five Chinese landscapes and rejected a remake.');
+    state='normal';
     // Only after real first publication, simulate a prior day with remote URLs.
     const old = snapshot.published.map((item, i) => ({
       ...item,
@@ -429,11 +557,14 @@ async function run() {
     inputs.close();
     inputs.closeAllConnections();
     fs.rmSync(work, { recursive: true, force: true, maxRetries: 4 });
-    console.log('Closed isolated fixture.');
+    for(const chunks of rawLogs) clean(Buffer.concat(chunks),'server logs');
+    console.log('Closed isolated fixture. Server stdout and stderr free of markers.');
   }
 }
 
 (process.argv[2] === '--next' ? startNext() : run()).catch((error) => {
-  console.error(error);
+  // Do not print raw requests, cookies, failure bodies or server logs.
+  console.error(error.name, error.stack?.split('\n').filter(line=>line.trim().startsWith('at ')).slice(0,6).join('\n'));
+  if(error.code==='ERR_ASSERTION') console.error(String(error.message).replace(/[a-f0-9]{24,}/gi,'[redacted]').slice(0,180));
   process.exitCode = 1;
 });

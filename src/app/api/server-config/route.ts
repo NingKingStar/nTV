@@ -31,7 +31,7 @@ export async function GET(request: NextRequest) {
         externalServerUrl: undefined,
       }
     : {
-        enabled: process.env.WATCH_ROOM_ENABLED === 'true',
+        enabled: process.env.WATCH_ROOM_ENABLED === 'true' && process.env.NTV_PRIVATE_ROOMS === undefined,
         serverType:
           (process.env.WATCH_ROOM_SERVER_TYPE as 'internal' | 'external') || 'internal',
         externalServerUrl: process.env.WATCH_ROOM_EXTERNAL_SERVER_URL,

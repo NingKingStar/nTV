@@ -18,6 +18,7 @@ pub enum ApiError {
     Forbidden,
     RateLimited(Option<u64>),
     Http(u16),
+    SourceStatus(u16, String),
     Network(String),
     BadResponse(String),
     Unsupported(String),
@@ -32,6 +33,7 @@ impl ApiError {
             Self::Http(s) => format!("实例返回 HTTP {s}"),
             Self::Network(_) => "网络、TLS 或超时错误，请检查实例后重试".into(),
             Self::BadResponse(s) | Self::Unsupported(s) => s.clone(),
+            Self::SourceStatus(_, message) => message.clone(),
         }
     }
     pub fn is_auth(&self) -> bool {
@@ -44,6 +46,7 @@ pub struct Request {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub replay: bool,
 }
 impl Request {
     pub fn get(url: String) -> Self {
@@ -52,10 +55,12 @@ impl Request {
             method: "GET".into(),
             headers: vec![],
             body: vec![],
+            replay: true,
         }
     }
 }
 pub struct Response {
+    pub(crate) auth_cookie: Option<String>,
     status: u16,
     text: String,
     retry_after: Option<u64>,
@@ -305,13 +310,25 @@ fn proxy_for(url: &str) -> Option<&'static str> {
 }
 
 fn agent(seconds: u64, proxy: Option<&str>) -> ureq::Agent {
+    type AgentPool = std::collections::BTreeMap<(u64, Option<String>), ureq::Agent>;
+    static POOL: OnceLock<Mutex<AgentPool>> = OnceLock::new();
+    let key = (seconds, proxy.map(str::to_owned));
+    let map = POOL.get_or_init(|| Mutex::new(AgentPool::new()));
+    if let Some(existing) = map.lock().unwrap().get(&key).cloned() {
+        return existing;
+    }
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(12)
+        .timeout_connect(Duration::from_secs(seconds.clamp(2, 6)))
         .timeout(Duration::from_secs(seconds));
     if let Some(proxy) = proxy.and_then(|p| ureq::Proxy::new(p).ok()) {
         builder = builder.proxy(proxy);
     }
-    builder.build()
+    let built = builder.build();
+    map.lock().unwrap().insert(key, built.clone());
+    built
 }
 
 /// Builder that resolves the same proxy as ordinary API calls. Streaming
@@ -349,7 +366,11 @@ pub async fn raw(r: Request, seconds: u64) -> Result<Response, ApiError> {
                     ureq::Error::Status(_, v) => v,
                     // A stale proxy is common on Windows; retry the same
                     // request directly before reporting a network failure.
-                    first if proxy.is_some() => {
+                    first
+                        if r.replay
+                            && proxy.is_some()
+                            && matches!(r.method.as_str(), "GET" | "HEAD") =>
+                    {
                         let mut direct = agent(seconds, None).request(&r.method, &r.url);
                         for (n, v) in &r.headers {
                             direct = direct.set(n, v);
@@ -372,6 +393,20 @@ pub async fn raw(r: Request, seconds: u64) -> Result<Response, ApiError> {
                 },
             };
             let status = resp.status();
+            let auth_cookie = if r.method == "GET"
+                && url::Url::parse(&r.url).is_ok_and(|u| {
+                    ["/api/auth/qr/status", "/api/telegram/login/status"]
+                        .iter()
+                        .any(|suffix| u.path().ends_with(suffix))
+                }) {
+                resp.all("Set-Cookie")
+                    .into_iter()
+                    .filter_map(|line| line.split(';').next()?.trim().strip_prefix("auth="))
+                    .find(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             let retry_after = resp.header("Retry-After").and_then(|s| s.parse().ok());
             let mut bytes = Vec::new();
             resp.into_reader()
@@ -382,6 +417,7 @@ pub async fn raw(r: Request, seconds: u64) -> Result<Response, ApiError> {
                 return Err(ApiError::BadResponse("响应超过 8 MiB 限制".into()));
             }
             Ok(Response {
+                auth_cookie,
                 status,
                 text: String::from_utf8(bytes)
                     .map_err(|_| ApiError::BadResponse("响应编码不是 UTF-8".into()))?,
@@ -435,14 +471,17 @@ async fn renew(base: &str, seed: &str, failed_token: Option<&str>) -> Result<Str
     crate::relay::update_token(base, &token);
     Ok(token)
 }
-pub async fn send(mut r: Request, seconds: u64) -> Result<Response, ApiError> {
+pub async fn send(r: Request, seconds: u64) -> Result<Response, ApiError> {
+    classify(send_with_status(r, seconds).await?)
+}
+pub(crate) async fn send_with_status(mut r: Request, seconds: u64) -> Result<Response, ApiError> {
     let bearer = r
         .headers
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("authorization"))
         .map(|(_, v)| v.trim_start_matches("Bearer ").to_owned());
     let Some(seed) = bearer else {
-        return classify(raw(r, seconds).await?);
+        return raw(r, seconds).await;
     };
     let a = AUTH
         .lock()
@@ -459,12 +498,16 @@ pub async fn send(mut r: Request, seconds: u64) -> Result<Response, ApiError> {
     if !is_current(&a.base, &seed) {
         return Err(ApiError::Unauthorized);
     }
-    if response.status == 401 && a.storage != "localstorage" {
+    if response.status == 401 && r.replay && a.storage != "localstorage" {
         let token = renew(&a.base, &seed, Some(&token)).await?;
         replace_auth(&mut r, &token);
-        return classify(raw(r, seconds).await?);
+        let retried = raw(r, seconds).await?;
+        if !is_current(&a.base, &seed) {
+            return Err(ApiError::Unauthorized);
+        }
+        return Ok(retried);
     }
-    classify(response)
+    Ok(response)
 }
 /// Off-UI relay workers share the same single-flight gate as API calls.
 pub fn media_token(base: &str, seed: &str, failed: Option<&str>) -> Result<String, ApiError> {

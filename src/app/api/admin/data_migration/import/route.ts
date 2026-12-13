@@ -7,8 +7,9 @@ import { gunzip } from 'zlib';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { configSelfCheck, setCachedConfig } from '@/lib/config';
 import { SimpleCrypto } from '@/lib/crypto';
+import { clearProgress,updateProgress } from '@/lib/data-migration-progress';
 import { db } from '@/lib/db';
-import { updateProgress, clearProgress } from '@/lib/data-migration-progress';
+import { preserveTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -80,6 +81,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: '备份文件格式无效' }, { status: 400 });
     }
 
+    // A sanitized backup cannot replace this server's private setting.
+    const previousSite = (await db.getAdminConfig())?.SiteConfig;
+    importData.data.adminConfig = configSelfCheck(importData.data.adminConfig);
+    preserveTmdbKey(importData.data.adminConfig.SiteConfig, previousSite);
     const importUsernames = Object.keys(importData.data.userData || {});
 
     // 开始导入数据 - 先清空现有数据
@@ -94,7 +99,6 @@ export async function POST(req: NextRequest) {
     console.log(`已清除 ${existingUsers.users.length} 个现有V2用户`);
 
     // 导入管理员配置
-    importData.data.adminConfig = configSelfCheck(importData.data.adminConfig);
     await db.saveAdminConfig(importData.data.adminConfig);
     await setCachedConfig(importData.data.adminConfig);
 
@@ -333,15 +337,14 @@ export async function POST(req: NextRequest) {
       serverVersion: typeof importData.serverVersion === 'string' ? importData.serverVersion : '未知版本'
     });
 
-  } catch (error) {
-    console.error('数据导入失败:', error);
+  } catch {
     // 清除进度信息
     const authInfo = getAuthInfoFromCookie(req);
     if (authInfo?.username) {
       clearProgress(authInfo.username, 'import');
     }
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : '导入失败' },
+      { error: '导入失败' },
       { status: 500 }
     );
   }

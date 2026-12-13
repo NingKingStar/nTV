@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { db } from '@/lib/db';
+import { preserveTmdbKey } from '@/lib/tmdb-credentials';
 import { normalizeApiBaseUrl } from '@/lib/url';
 
 export const runtime = 'nodejs';
@@ -250,6 +251,7 @@ export async function POST(request: NextRequest) {
 
     // 更新缓存中的站点设置
     // API Base URL 统一去尾斜杠，避免运行时拼接路径出现 //
+    const previous = adminConfig.SiteConfig;
     adminConfig.SiteConfig = {
       SiteName,
       Announcement,
@@ -307,6 +309,7 @@ export async function POST(request: NextRequest) {
     };
 
     // 写入数据库
+    preserveTmdbKey(adminConfig.SiteConfig, previous);
     await db.saveAdminConfig(adminConfig);
 
     return NextResponse.json(
@@ -317,12 +320,10 @@ export async function POST(request: NextRequest) {
         },
       }
     );
-  } catch (error) {
-    console.error('更新站点配置失败:', error);
+  } catch {
     return NextResponse.json(
       {
         error: '更新站点配置失败',
-        details: (error as Error).message,
       },
       { status: 500 }
     );

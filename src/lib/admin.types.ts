@@ -31,6 +31,7 @@ export interface AdminConfig {
     DanmakuAutoLoadDefault?: boolean; // 是否默认自动加载弹幕（用户可在本地覆盖）
     // TMDB配置
     TMDBApiKey?: string;
+    TMDBConfigured?: boolean; // Derived for admin reads only.
     TMDBProxy?: string;
     TMDBReverseProxy?: string;
     // TMDB 图片默认地址：用户未在本地数据源设置中配置时，图片默认使用该地址

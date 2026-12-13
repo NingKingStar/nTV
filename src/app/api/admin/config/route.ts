@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { AdminConfigResult } from '@/lib/admin.types';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
+import { clientAdminConfig, preserveTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -29,7 +30,7 @@ export async function GET(request: NextRequest) {
     const config = await getConfig();
     const result: AdminConfigResult = {
       Role: 'owner',
-      Config: config,
+      Config: clientAdminConfig(config),
     };
     if (username === process.env.USERNAME) {
       result.Role = 'owner';
@@ -53,12 +54,10 @@ export async function GET(request: NextRequest) {
         'Cache-Control': 'no-store', // 管理员配置不缓存
       },
     });
-  } catch (error) {
-    console.error('获取管理员配置失败:', error);
+  } catch {
     return NextResponse.json(
       {
         error: '获取管理员配置失败',
-        details: (error as Error).message,
       },
       { status: 500 }
     );
@@ -99,6 +98,7 @@ export async function POST(request: NextRequest) {
 
     // 自检配置
     const checkedConfig = configSelfCheck(newConfig);
+    preserveTmdbKey(checkedConfig.SiteConfig, (await getConfig()).SiteConfig);
 
     // 保存到数据库
     await db.saveAdminConfig(checkedConfig);
@@ -107,10 +107,9 @@ export async function POST(request: NextRequest) {
     await setCachedConfig(checkedConfig);
 
     return NextResponse.json({ success: true, message: '配置已保存' });
-  } catch (error) {
-    console.error('保存配置失败:', error);
+  } catch {
     return NextResponse.json(
-      { error: '保存配置失败: ' + (error as Error).message },
+      { error: '保存配置失败' },
       { status: 500 }
     );
   }

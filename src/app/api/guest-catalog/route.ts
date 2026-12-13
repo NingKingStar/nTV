@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 
 import {
@@ -96,6 +97,77 @@ function metadata(row: CmsRow, source: string, sourceName: string) {
   };
 }
 
+// Cache only approved public DTOs. No raw CMS payloads, detail or search pages.
+type GuestPage = {
+  results: ReturnType<typeof metadata>[];
+  categories: { id: string; name: string; pid: string }[];
+  pageCount: number;
+  total: number;
+};
+type Snapshot = {
+  page: GuestPage;
+  expires: number;
+  failures: number;
+  retry: number;
+};
+type Ticket = { source: string; saved?: Snapshot };
+type GuestScope = {
+  stamp: string;
+  pages: Map<string, Ticket>;
+  revocations: Map<string, number>;
+};
+let currentScope: GuestScope | undefined;
+const MAX_PAGES = 96;
+const MAX_AGE_MS = 30 * 60 * 1000;
+const MAX_PAGE_BYTES = 128 * 1024;
+
+function allowedKeys() {
+  return new Set(
+    (process.env.DESKTOP_GUEST_SOURCE_KEYS ?? '')
+      .split(',')
+      .map((key) => key.trim())
+      .filter(Boolean)
+  );
+}
+
+async function guestAccess(allowed: Set<string>) {
+  const sites = (await getAvailableApiSites()).filter((s) =>
+    allowed.has(s.key)
+  );
+  const filterCategory = !(await getConfig()).SiteConfig.DisableYellowFilter;
+  const stamp = createHash('sha256')
+    .update(
+      JSON.stringify([filterCategory, sites.map((s) => [s.key, s.name, s.api])])
+    )
+    .digest('hex');
+  return { sites, filterCategory, stamp };
+}
+
+const retryableCodes = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+function retryable(error: unknown) {
+  const e = error as {
+    name?: string;
+    code?: string;
+    cause?: { code?: string };
+  };
+  return (
+    e?.name === 'TimeoutError' ||
+    retryableCodes.has(e?.cause?.code ?? e?.code ?? '')
+  );
+}
+
 async function cc0Response(request: NextRequest) {
   const query = request.nextUrl.searchParams;
   const op = query.get('op');
@@ -162,14 +234,13 @@ async function cc0Response(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
-  if (cc0CatalogEnabled()) return cc0Response(request);
-  const allowed = new Set(
-    (process.env.DESKTOP_GUEST_SOURCE_KEYS ?? '')
-      .split(',')
-      .map((key) => key.trim())
-      .filter(Boolean)
-  );
+  if (cc0CatalogEnabled()) {
+    currentScope = undefined;
+    return cc0Response(request);
+  }
+  const allowed = allowedKeys();
   if (!allowed.size || !process.env.PASSWORD) {
+    currentScope = undefined;
     return catalogJson({ error: 'Guest catalog unavailable' }, { status: 404 });
   }
   const query = request.nextUrl.searchParams;
@@ -194,10 +265,10 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const sites = (await getAvailableApiSites()).filter((site) =>
-      allowed.has(site.key)
-    );
-    const filterCategory = !(await getConfig()).SiteConfig.DisableYellowFilter;
+    const { sites, filterCategory, stamp } = await guestAccess(allowed);
+    if (!currentScope || stamp !== currentScope.stamp)
+      currentScope = { stamp, pages: new Map(), revocations: new Map() };
+    const scope = currentScope;
     const allowedCategory = (name: string) =>
       !filterCategory ||
       (name.length > 0 && !yellowWords.some((word) => name.includes(word)));
@@ -212,11 +283,21 @@ export async function GET(request: NextRequest) {
     const selected = sites.find((site) => site.key === siteKey);
     if (!selected && (siteKey !== null || (!isSearch && !isRecent)))
       return catalogJson({ error: 'Unknown public source' }, { status: 404 });
-    const selectedSites = selected ? [selected] : isSearch ? sites : sites.slice(0, 12);
+    const selectedSites = selected
+      ? [selected]
+      : isSearch
+      ? sites
+      : sites.slice(0, 12);
+    const revision = (source: string) => scope.revocations.get(source) ?? 0;
+    const revisions = selectedSites.map((s) => revision(s.key));
     const globalSearch = isSearch && !selected;
     const signal = globalSearch
-      ? nodeAbortSignal.any([request.signal, AbortSignal.timeout(SEARCH_BUDGET_MS)])
+      ? nodeAbortSignal.any([
+          request.signal,
+          AbortSignal.timeout(SEARCH_BUDGET_MS),
+        ])
       : request.signal;
+    const stale = new Map<GuestPage, () => boolean>();
     const fetchRows = async (site: (typeof sites)[number]) => {
       const url = new URL(site.api);
       const category = query.get('categoryId') ?? '';
@@ -248,22 +329,82 @@ export async function GET(request: NextRequest) {
         default:
           throw Error('Unknown catalog operation');
       }
-      const response = await fetch(url, {
-        headers: API_CONFIG.search.headers,
-        signal: nodeAbortSignal.any([
-          signal,
-          AbortSignal.timeout(globalSearch ? SEARCH_SOURCE_TIMEOUT_MS : 6500),
-        ]),
-        redirect: 'error',
-      });
-      if (!response.ok) throw Error('Catalog unavailable');
+      const key =
+        operation === 'categories' || operation === 'videos' || isRecent
+          ? createHash('sha256')
+              .update(JSON.stringify([site.key, operation, url.href]))
+              .digest('hex')
+          : '';
+      const saved = key ? scope.pages.get(key)?.saved : undefined;
+      const ticket: Ticket = { source: site.key, saved };
+      const active = () => !signal.aborted && scope === currentScope;
+      const canReuse = () =>
+        !!saved &&
+        active() &&
+        scope.pages.get(key)?.saved === saved &&
+        Date.now() < saved.expires;
+      const fallback = (failure: boolean) => {
+        if (!saved || !canReuse()) throw Error('Catalog unavailable');
+        if (failure && ++saved.failures >= 2) saved.retry = Date.now() + 15_000;
+        stale.set(saved.page, canReuse);
+        return saved.page;
+      };
+      if (saved && canReuse() && Date.now() < saved.retry)
+        return fallback(false);
+
+      // Only the newest request may write. A denial invalidates all shared
+      // snapshots for that source even if a newer request is in flight.
+      if (key && active()) {
+        scope.pages.delete(key);
+        const oldest = scope.pages.keys().next();
+        if (scope.pages.size >= MAX_PAGES && !oldest.done)
+          scope.pages.delete(oldest.value);
+        scope.pages.set(key, ticket);
+      }
+      const revoke = () => {
+        scope.revocations.set(site.key, revision(site.key) + 1);
+        scope.pages.forEach((value, name) => {
+          if (value.source === site.key) scope.pages.delete(name);
+        });
+      };
+      let response: Response;
+      let body: string;
+      try {
+        response = await fetch(url, {
+          headers: API_CONFIG.search.headers,
+          signal: nodeAbortSignal.any([
+            signal,
+            AbortSignal.timeout(globalSearch ? SEARCH_SOURCE_TIMEOUT_MS : 6500),
+          ]),
+          redirect: 'manual',
+        });
+        body = response.ok ? await response.text() : '';
+      } catch (error) {
+        if (retryable(error)) return fallback(true);
+        if (key && !signal.aborted) revoke();
+        throw error;
+      }
+      if (!response.ok) {
+        if (response.status >= 500 || [408, 429].includes(response.status))
+          return fallback(true);
+        if (key || [401, 403].includes(response.status)) revoke();
+        throw Error('Catalog unavailable');
+      }
+      // Do not let an empty or malformed response revive a shared stale page.
+      const current = key ? scope.pages.get(key) : undefined;
+      if (current && current.saved === saved) current.saved = undefined;
       const data = parseJsonLosslessIntegers<{
         list?: CmsRow[];
         class?: CmsRow[];
         pagecount?: number;
         total?: number;
-      }>(await response.text());
-      return {
+      }>(body);
+      if (
+        key &&
+        !Array.isArray(operation === 'categories' ? data.class : data.list)
+      )
+        throw Error('Invalid catalog response');
+      const pageData: GuestPage = {
         results: (data.list ?? [])
           .slice(0, 60)
           .map((row) => metadata(row, site.key, text(site.name)))
@@ -281,31 +422,88 @@ export async function GET(request: NextRequest) {
         pageCount: Math.min(300, Math.max(0, Number(data.pagecount) || 0)),
         total: Math.max(0, Number(data.total) || 0),
       };
+      if (active() && current === ticket) {
+        const snapshot =
+          operation === 'categories'
+            ? { ...pageData, results: [] }
+            : { ...pageData, categories: [] };
+        if (
+          (snapshot.results.length || snapshot.categories.length) &&
+          Buffer.byteLength(JSON.stringify(snapshot)) <= MAX_PAGE_BYTES
+        ) {
+          ticket.saved = {
+            page: snapshot,
+            expires: Date.now() + MAX_AGE_MS,
+            failures: 0,
+            retry: 0,
+          };
+        }
+      }
+      return pageData;
     };
     // Keep the configured source order even when faster sources finish first.
     const results: Awaited<ReturnType<typeof fetchRows>>[] = [];
     let next = 0;
-    const concurrency = globalSearch ? SEARCH_CONCURRENCY : selectedSites.length;
+    const concurrency = globalSearch
+      ? SEARCH_CONCURRENCY
+      : selectedSites.length;
     await Promise.all(
-      Array.from({ length: Math.min(concurrency, selectedSites.length) }, async () => {
-        while (next < selectedSites.length && !signal.aborted) {
-          const index = next++;
-          try {
-            results[index] = await fetchRows(selectedSites[index]);
-          } catch {
-            // A failed upstream must not discard another source's results.
+      Array.from(
+        { length: Math.min(concurrency, selectedSites.length) },
+        async () => {
+          while (next < selectedSites.length && !signal.aborted) {
+            const index = next++;
+            try {
+              results[index] = await fetchRows(selectedSites[index]);
+            } catch {
+              // A failed upstream must not discard another source's results.
+            }
           }
         }
-      })
+      )
     );
-    const ok = results.filter(Boolean);
+    // A source can be revoked while the other parallel calls are pending.
+    // Check the actual current policy as well as the generation (A -> B -> A).
+    if (stale.size && scope === currentScope) {
+      const latest = await guestAccess(allowedKeys());
+      if (
+        scope === currentScope &&
+        (cc0CatalogEnabled() ||
+          !process.env.PASSWORD ||
+          latest.stamp !== scope.stamp)
+      ) {
+        currentScope = undefined;
+      }
+    }
+    if (scope !== currentScope || request.signal.aborted)
+      return catalogJson(
+        { error: 'Public catalog unavailable' },
+        { status: 502 }
+      );
+    const ok = results.filter(
+      (row, index) =>
+        row &&
+        revisions[index] === revision(selectedSites[index].key) &&
+        (stale.get(row)?.() ?? true)
+    );
+    const pagination = ok[0];
+    const staleCount = ok.filter((row) => stale.has(row)).length;
+    // Stable order within each group, preserving the original pagination.
+    if (isRecent && staleCount)
+      ok.sort((a, b) => Number(stale.has(a)) - Number(stale.has(b)));
+    const listing = (body: unknown) => {
+      const response = catalogJson(body);
+      if (staleCount)
+        response.headers.set('X-NTV-Stale-Sources', String(staleCount));
+      return response;
+    };
     if (selectedSites.length && !ok.length)
       return catalogJson(
         { error: 'Public catalog unavailable' },
         { status: 502 }
       );
     if (operation === 'categories')
-      return catalogJson({ categories: ok[0]?.categories ?? [] });
+      return listing({ categories: ok[0]?.categories ?? [] });
     if (operation === 'detail') {
       const row = ok[0]?.results.find((row) => row.id === query.get('id'));
       return row
@@ -317,15 +515,8 @@ export async function GET(request: NextRequest) {
       const row = results.find((row) => row.work_id === workId);
       if (!row)
         return catalogJson({ error: 'Unknown public work' }, { status: 404 });
-      const {
-        title,
-        year,
-        work_id,
-        poster,
-        desc,
-        type_name,
-        episodes_titles,
-      } = row;
+      const { title, year, work_id, poster, desc, type_name, episodes_titles } =
+        row;
       return catalogJson({
         title,
         year,
@@ -336,11 +527,11 @@ export async function GET(request: NextRequest) {
         episodes_titles,
       });
     }
-    return catalogJson({
+    return listing({
       results: ok.flatMap((data) => data.results),
       page,
-      pageCount: ok[0]?.pageCount ?? 0,
-      total: ok[0]?.total ?? 0,
+      pageCount: pagination?.pageCount ?? 0,
+      total: pagination?.total ?? 0,
     });
   } catch {
     return catalogJson(

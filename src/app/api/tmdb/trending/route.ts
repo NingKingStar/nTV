@@ -5,6 +5,7 @@ import { NextResponse } from 'next/server';
 import { getConfig } from '@/lib/config';
 import { fetchDoubanData } from '@/lib/douban';
 import { getTMDBTrendingContent, getTMDBVideos } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 // 缓存配置 - 服务器内存缓存3小时
 const CACHE_DURATION = 3 * 60 * 60 * 1000; // 3小时
@@ -55,7 +56,7 @@ export async function GET() {
       };
     } else {
       // 使用TMDB数据源（默认）
-      const apiKey = config.SiteConfig?.TMDBApiKey;
+      const apiKey = getTmdbKey(config.SiteConfig);
       const proxy = config.SiteConfig?.TMDBProxy;
       const reverseProxy = config.SiteConfig?.TMDBReverseProxy;
 
@@ -90,8 +91,7 @@ export async function GET() {
     }
 
     return NextResponse.json(result);
-  } catch (error) {
-    console.error('获取热门内容失败:', error);
+  } catch {
     return NextResponse.json(
       { code: 500, message: '获取热门内容失败' },
       { status: 500 }

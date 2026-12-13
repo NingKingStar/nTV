@@ -2,11 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
 import {
-  getTMDBImageUrl,
   getTMDBMovieRecommendations,
   getTMDBTVRecommendations,
   searchTMDBMulti,
 } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
+import { getTMDBImageUrl } from '@/lib/tmdb-image-base';
 
 // 服务器端缓存（1天）
 const searchCache = new Map<string, { data: any; timestamp: number }>();
@@ -61,7 +62,7 @@ export async function GET(request: NextRequest) {
     }
 
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -187,8 +188,7 @@ export async function GET(request: NextRequest) {
         },
       }
     );
-  } catch (error) {
-    console.error('获取 TMDB 推荐失败:', error);
+  } catch {
     return NextResponse.json(
       { error: '获取推荐失败' },
       { status: 500 }

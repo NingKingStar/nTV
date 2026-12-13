@@ -17,6 +17,7 @@ import {
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { hasFeaturePermission } from '@/lib/permissions';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -91,7 +92,7 @@ function transformToSSE(
       let inThinkingBlock = false; // 是否在thinking块内
 
       try {
-        while (true) {
+        for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
 
@@ -272,6 +273,7 @@ async function handleNewMode(
   }
 
   // 组装数据源
+  const tmdbKey = getTmdbKey(adminConfig?.SiteConfig);
   const dataSources: ToolDataSources = {
     webSearch:
       aiConfig.EnableWebSearch && aiConfig.WebSearchProvider
@@ -288,9 +290,9 @@ async function handleNewMode(
           }
         : undefined,
     tmdb:
-      adminConfig?.SiteConfig?.TMDBApiKey
+      tmdbKey
         ? {
-            apiKey: adminConfig.SiteConfig.TMDBApiKey,
+            apiKey: tmdbKey,
             proxy: adminConfig.SiteConfig.TMDBProxy,
             reverseProxy: adminConfig.SiteConfig.TMDBReverseProxy,
           }
@@ -397,7 +399,7 @@ export async function POST(request: NextRequest) {
         serperApiKey: aiConfig.SerperApiKey,
         serpApiKey: aiConfig.SerpApiKey,
         // TMDB 配置
-        tmdbApiKey: adminConfig.SiteConfig.TMDBApiKey,
+        tmdbApiKey: getTmdbKey(adminConfig.SiteConfig),
         tmdbProxy: adminConfig.SiteConfig.TMDBProxy,
         tmdbReverseProxy: adminConfig.SiteConfig.TMDBReverseProxy,
         // 决策模型配置（固定使用自定义provider，复用主模型的API配置）

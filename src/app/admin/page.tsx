@@ -369,6 +369,7 @@ interface SiteConfig {
   DanmakuApiToken: string;
   DanmakuAutoLoadDefault?: boolean;
   TMDBApiKey?: string;
+  TMDBConfigured?: boolean;
   TMDBProxy?: string;
   TMDBReverseProxy?: string;
   TMDBImageBaseUrl?: string;
@@ -8059,7 +8060,7 @@ const SiteConfigComponent = ({
         DanmakuApiToken: config.SiteConfig.DanmakuApiToken || '87654321',
         DanmakuAutoLoadDefault:
           config.SiteConfig.DanmakuAutoLoadDefault !== false,
-        TMDBApiKey: config.SiteConfig.TMDBApiKey || '',
+        TMDBApiKey: '',
         TMDBProxy: config.SiteConfig.TMDBProxy || '',
         TMDBReverseProxy: config.SiteConfig.TMDBReverseProxy || '',
         TMDBImageBaseUrl:
@@ -8185,6 +8186,7 @@ const SiteConfigComponent = ({
           throw new Error(data.error || `保存失败: ${resp.status}`);
         }
 
+        setSiteSettings((prev) => ({ ...prev, TMDBApiKey: '' }));
         showSuccess('保存成功, 请刷新页面', showAlert);
         await refreshConfig();
       } catch (err) {
@@ -8843,8 +8845,13 @@ const SiteConfigComponent = ({
               TMDB API Key
             </label>
             <input
-              type='text'
-              placeholder='请输入 TMDB API Key（多个key用英文逗号分隔）'
+              type='password'
+              autoComplete='new-password'
+              placeholder={
+                config.SiteConfig.TMDBConfigured
+                  ? '已配置 · 留空保留，运行时配置优先'
+                  : '填写新密钥，多个密钥用英文逗号分隔'
+              }
               value={siteSettings.TMDBApiKey}
               onChange={(e) =>
                 setSiteSettings((prev) => ({
@@ -13892,7 +13899,7 @@ function AdminPageClient() {
           </div>
 
           {/* TMDB 未配置提示 */}
-          {config && !config.SiteConfig.TMDBApiKey && (
+          {config && !config.SiteConfig.TMDBConfigured && (
             <div className='bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4 mb-4'>
               <div className='flex items-start gap-3'>
                 <div className='flex-shrink-0 mt-0.5'>

@@ -4,10 +4,12 @@
  * 负责协调AI与联网搜索、豆瓣API、TMDB API之间的数据交互
  */
 
+import { parseStringPromise } from 'xml2js';
+
 import { fetchDoubanData as fetchDoubanAPI } from '@/lib/douban';
 import { getNextApiKey } from '@/lib/tmdb.client';
+import { tmdbRequest } from '@/lib/tmdb-request';
 import { normalizeApiBaseUrl } from '@/lib/url';
-import { parseStringPromise } from 'xml2js';
 
 export interface VideoContext {
   title?: string;
@@ -286,33 +288,14 @@ export async function fetchTMDBData(
       return null;
     }
 
-    // 使用反代代理或默认 Base URL
-    const baseUrl = tmdbReverseProxy || 'https://api.themoviedb.org';
-    // 使用 TMDB API 获取详情
-    // TMDB API: https://api.themoviedb.org/3/{type}/{id}
-    const url = `${baseUrl}/3/${params.type}/${params.id}?api_key=${actualKey}&language=zh-CN&append_to_response=keywords,similar`;
-
-    console.log('📡 获取TMDB详情:', params.type, params.id);
-
-    const fetchOptions: any = tmdbProxy
-      ? {
-          // 如果有代理，使用 node-fetch 和代理
-          signal: AbortSignal.timeout(15000),
-        }
-      : {
-          signal: AbortSignal.timeout(15000),
-        };
-
-    const response = await fetch(url, fetchOptions);
-
-    if (!response.ok) {
-      console.error('❌ TMDB API 请求失败:', response.status, response.statusText);
-      return null;
-    }
-
-    return await response.json();
-  } catch (error) {
-    console.error('❌ TMDB数据获取失败:', error);
+    const result = await tmdbRequest(
+      '/3/' + params.type + '/' + params.id + '?language=zh-CN&append_to_response=keywords,similar',
+      actualKey,
+      tmdbProxy,
+      tmdbReverseProxy
+    );
+    return result.data;
+  } catch {
     return null;
   }
 }

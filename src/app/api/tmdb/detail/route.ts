@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { getTMDBMovieDetails, getTMDBTVDetails } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -28,7 +29,7 @@ export async function GET(request: NextRequest) {
     }
 
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -52,10 +53,9 @@ export async function GET(request: NextRequest) {
     }
 
     return NextResponse.json(response.details);
-  } catch (error) {
-    console.error('TMDB详情获取失败:', error);
+  } catch {
     return NextResponse.json(
-      { error: '获取详情失败', details: (error as Error).message },
+      { error: '获取详情失败' },
       { status: 500 }
     );
   }

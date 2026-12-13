@@ -2,11 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
 import {
-  getTMDBImageUrl,
   getTMDBMovieDetails,
   getTMDBTVDetails,
   searchTMDBMulti,
 } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
+import { getTMDBImageUrl } from '@/lib/tmdb-image-base';
 
 // 服务器端缓存（内存）
 const searchCache = new Map<
@@ -60,7 +61,7 @@ export async function GET(request: NextRequest) {
 
     // 获取配置
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -174,8 +175,7 @@ export async function GET(request: NextRequest) {
         'Cache-Control': 'public, max-age=86400', // 浏览器缓存1天
       },
     });
-  } catch (error) {
-    console.error('获取 TMDB 详情失败:', error);
+  } catch {
     return NextResponse.json(
       { error: '获取详情失败' },
       { status: 500 }

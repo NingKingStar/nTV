@@ -1,0 +1,13 @@
+# Optional overlay. Mount a private v3 key from outside the build context.
+# 可选覆盖文件。独立挂载构建上下文外的私密 v3 密钥文件。
+services:
+  ntv:
+    environment:
+      TMDB_API_KEY_FILE: /run/secrets/ntv_tmdb
+    volumes:
+      - type: bind
+        source: "${NTV_TMDB_FILE:?Supply the absolute path of the private v3 key file}"
+        target: /run/secrets/ntv_tmdb
+        read_only: true
+        bind:
+          create_host_path: false

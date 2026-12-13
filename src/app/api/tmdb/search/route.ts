@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { searchTMDBMulti } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -27,7 +28,7 @@ export async function GET(request: NextRequest) {
     }
 
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -62,10 +63,9 @@ export async function GET(request: NextRequest) {
       results: validResults,
       total: validResults.length,
     });
-  } catch (error) {
-    console.error('TMDB搜索失败:', error);
+  } catch {
     return NextResponse.json(
-      { error: '搜索失败', details: (error as Error).message },
+      { error: '搜索失败' },
       { status: 500 }
     );
   }

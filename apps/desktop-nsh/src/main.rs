@@ -12,6 +12,9 @@ fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MOONTV_DATA_DIR").filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
+    if moontv_native::visual_preview::isolated() {
+        return Some(moontv_native::visual_preview::data_dir());
+    }
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .map(|base| PathBuf::from(base).join("MoonTVPlus").join("nsh"))
@@ -19,7 +22,9 @@ fn data_dir() -> Option<PathBuf> {
 
 fn main() -> impl std::process::Termination {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    moontv_native::media_server::start();
+    if !moontv_native::visual_preview::official() {
+        moontv_native::media_server::start();
+    }
     moontv_native::relay::start();
     nsh_platform_windows::run_app(
         nsh_platform_windows::AppSource::Rust(
@@ -27,9 +32,18 @@ fn main() -> impl std::process::Termination {
         ),
         nsh_platform_windows::AppOptions {
             title: "MoonTVPlus".to_owned(),
-            app_id: "org.moontvplus.desktop-nsh.p0".to_owned(),
+            notifications: true,
+            app_id: if moontv_native::visual_preview::modern_shell() {
+                "org.moontvplus.desktop-nsh.appearance-trial"
+            } else if moontv_native::visual_preview::isolated() {
+                "org.moontvplus.desktop-nsh.visual-preview"
+            } else {
+                "org.moontvplus.desktop-nsh.p0"
+            }
+            .to_owned(),
             size: (1440, 900),
             appearance: nsh_core::platform::Appearance::Dark,
+            background: moontv_native::visual_preview::background(),
             data_dir: data_dir(),
             ..Default::default()
         },

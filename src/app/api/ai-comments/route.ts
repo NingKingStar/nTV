@@ -7,6 +7,7 @@ import {
 } from '@/lib/ai-comment-generator';
 import { ToolDataSources } from '@/lib/ai-tool-agent';
 import { getConfig } from '@/lib/config';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -149,11 +150,12 @@ export async function GET(request: NextRequest) {
               ? webSearch
               : undefined;
 
+          const tmdbKey = getTmdbKey(config.SiteConfig);
           toolDataSources = {
             webSearch: usableWebSearch,
-            tmdb: config.SiteConfig?.TMDBApiKey
+            tmdb: tmdbKey
               ? {
-                  apiKey: config.SiteConfig.TMDBApiKey,
+                  apiKey: tmdbKey,
                   proxy: config.SiteConfig.TMDBProxy,
                   reverseProxy: config.SiteConfig.TMDBReverseProxy,
                 }

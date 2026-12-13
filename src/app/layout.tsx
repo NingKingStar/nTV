@@ -83,7 +83,6 @@ export default async function RootLayout({
   let enableComments = false;
   let danmakuAutoLoadDefault = true;
   let recommendationDataSource = 'Mixed';
-  let tmdbApiKey = '';
   let tmdbImageBaseUrl = 'https://image.tmdb.org';
   let bangumiDataSource =
     (process.env.NEXT_PUBLIC_BANGUMI_DATA_SOURCE as any) || 'direct';
@@ -171,7 +170,6 @@ export default async function RootLayout({
     danmakuAutoLoadDefault = config.SiteConfig.DanmakuAutoLoadDefault !== false;
     recommendationDataSource =
       config.SiteConfig.RecommendationDataSource || 'Mixed';
-    tmdbApiKey = config.SiteConfig.TMDBApiKey || '';
     tmdbImageBaseUrl =
       config.SiteConfig.TMDBImageBaseUrl || 'https://image.tmdb.org';
     bangumiDataSource = config.SiteConfig.BangumiDataSource || 'direct';
@@ -390,7 +388,6 @@ export default async function RootLayout({
             siteName={siteName}
             announcement={announcement}
             announcementDisplayMode={announcementDisplayMode}
-            tmdbApiKey={tmdbApiKey}
           >
             <WatchRoomProvider>
               <DownloadProvider>

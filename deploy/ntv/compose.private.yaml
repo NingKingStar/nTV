@@ -1,0 +1,26 @@
+# Use the locally built image. No pull, build, remote login or public port.
+# 仅用已在授权构建机生成并载入的本地镜像，禁止自动拉取和对外监听。
+services:
+  ntv:
+    image: ntv-private:1.0.8-r2
+    pull_policy: never
+    env_file:
+      - "${NTV_RUNTIME_ENV:?Supply an absolute private runtime env file outside the build context}"
+    environment:
+      NEXT_PUBLIC_STORAGE_TYPE: redis
+      NEXT_TELEMETRY_DISABLED: "1"
+      HOME_HERO_DIR: /app/.data/home-hero
+      HOME_HERO_CC0_CATALOG: "0"
+      WATCH_ROOM_SERVER_TYPE: internal
+      WATCH_ROOM_ENABLED: "false"
+      NTV_PRIVATE_ROOMS: "false"
+      ENABLE_TV_MODE: "false"
+      NTV_BIND_ADDRESS: "0.0.0.0"
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:18475:3000"
+    volumes:
+      - ntv-data:/app/.data
+volumes:
+  ntv-data: {}

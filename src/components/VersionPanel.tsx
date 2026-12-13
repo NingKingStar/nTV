@@ -12,6 +12,7 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
+import Image from 'next/image';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -440,6 +441,13 @@ export const VersionPanel: React.FC<VersionPanelProps> = ({
         {/* 内容区域 */}
         <div className='p-3 sm:p-6 overflow-y-auto max-h-[calc(95vh-140px)] sm:max-h-[calc(90vh-120px)]'>
           <div className='space-y-3 sm:space-y-6'>
+            <section className='rounded-xl border border-gray-200 p-4 dark:border-gray-700'>
+              <h3 className='mb-2 font-semibold'>影像资料致谢</h3>
+              <a href='https://www.themoviedb.org/' target='_blank' rel='noreferrer'>
+                <Image unoptimized src='/tmdb-credit.svg' width={138} height={18} alt='TMDB' />
+              </a>
+              <p className='mt-2 text-sm'>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+            </section>
             {/* 远程更新信息 */}
             {hasUpdate && (
               <div className='bg-gradient-to-r from-yellow-50 to-amber-50 dark:from-yellow-900/20 dark:to-amber-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3 sm:p-4'>

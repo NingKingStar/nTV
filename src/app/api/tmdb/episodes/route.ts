@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { getTVSeasonDetails } from '@/lib/tmdb.search';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -28,7 +29,7 @@ export async function GET(request: NextRequest) {
     }
 
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -52,10 +53,9 @@ export async function GET(request: NextRequest) {
     }
 
     return NextResponse.json(response.season);
-  } catch (error) {
-    console.error('获取集数详情失败:', error);
+  } catch {
     return NextResponse.json(
-      { error: '获取失败', details: (error as Error).message },
+      { error: '获取失败' },
       { status: 500 }
     );
   }

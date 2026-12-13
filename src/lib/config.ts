@@ -329,7 +329,6 @@ async function getInitConfig(
         process.env.DANMAKU_API_TOKEN || BUILTIN_DANMAKU_API_TOKEN,
       DanmakuAutoLoadDefault: true,
       // TMDB配置
-      TMDBApiKey: process.env.TMDB_API_KEY || '',
       TMDBProxy: process.env.TMDB_PROXY || '',
       TMDBReverseProxy: process.env.TMDB_REVERSE_PROXY || '',
       TMDBImageBaseUrl:

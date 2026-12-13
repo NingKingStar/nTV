@@ -6,9 +6,10 @@ import { gzip } from 'zlib';
 
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { SimpleCrypto } from '@/lib/crypto';
+import { clearProgress,updateProgress } from '@/lib/data-migration-progress';
 import { db } from '@/lib/db';
+import { clientAdminConfig } from '@/lib/tmdb-credentials';
 import { CURRENT_VERSION } from '@/lib/version';
-import { updateProgress, clearProgress } from '@/lib/data-migration-progress';
 
 export const runtime = 'nodejs';
 
@@ -55,7 +56,7 @@ export async function POST(req: NextRequest) {
       serverVersion: CURRENT_VERSION,
       data: {
         // 管理员配置
-        adminConfig: config,
+        adminConfig: clientAdminConfig(config),
         // 所有用户数据
         userData: {} as { [username: string]: any },
         // V2用户信息
@@ -194,15 +195,14 @@ export async function POST(req: NextRequest) {
       },
     });
 
-  } catch (error) {
-    console.error('数据导出失败:', error);
+  } catch {
     // 清除进度信息
     const authInfo = getAuthInfoFromCookie(req);
     if (authInfo?.username) {
       clearProgress(authInfo.username, 'export');
     }
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : '导出失败' },
+      { error: '导出失败' },
       { status: 500 }
     );
   }

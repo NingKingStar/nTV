@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { getTMDBVideoList, searchTMDBMulti } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -32,7 +33,7 @@ export async function GET(request: NextRequest) {
     const year = searchParams.get('year') || '';
 
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -107,10 +108,9 @@ export async function GET(request: NextRequest) {
       mediaType,
       videos: response.videos,
     });
-  } catch (error) {
-    console.error('TMDB视频获取失败:', error);
+  } catch {
     return NextResponse.json(
-      { error: '获取预告片失败', details: (error as Error).message },
+      { error: '获取预告片失败' },
       { status: 500 }
     );
   }

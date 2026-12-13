@@ -1,41 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any,no-console */
 
-import { safeFetch } from './safe-http';
+import { tmdbRequest } from './tmdb-request';
 
-import { getTmdbImageBaseUrl } from './tmdb-image-base';
-
-// TMDB API 默认 Base URL（不包含 /3/，由程序拼接）
-const DEFAULT_TMDB_BASE_URL = 'https://api.themoviedb.org';
-
-// TMDB API Key 轮询管理
 let currentKeyIndex = 0;
-
-/**
- * 检测是否在 Cloudflare 环境中运行
- */
-function isCloudflareEnvironment(): boolean {
-  return process.env.CF_PAGES === '1' || process.env.BUILD_TARGET === 'cloudflare';
-}
-
-/**
- * 统一的 fetch 函数，根据环境选择使用 node-fetch 或原生 fetch
- */
-async function universalFetch(url: string, proxy?: string): Promise<Response> {
-  const isCloudflare = isCloudflareEnvironment();
-
-  if (isCloudflare) {
-    // Cloudflare 环境：使用原生 fetch，忽略 proxy 参数
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(15000),
-    });
-    return response as unknown as Response;
-  } else {
-    // Node.js 环境：使用 node-fetch（safeFetch），支持 proxy
-    const signal = proxy ? AbortSignal.timeout(30000) : AbortSignal.timeout(15000);
-
-    return safeFetch(url, { signal }, proxy) as unknown as Response;
-  }
-}
 
 /**
  * 解析并获取下一个可用的 TMDB API Key
@@ -124,25 +91,24 @@ export async function getTMDBUpcomingMovies(
       return { code: 400, list: [] };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/movie/upcoming?api_key=${actualKey}&language=zh-CN&page=${page}&region=${region}`;
+    const url = `/3/movie/upcoming?language=zh-CN&page=${page}&region=${region}`;
 
     // 使用统一的 fetch 函数
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB API 请求失败:', response.status, response.statusText);
+      console.error('TMDB API 请求失败:', response.status);
       return { code: response.status, list: [] };
     }
 
-    const data: TMDBUpcomingResponse = await response.json() as TMDBUpcomingResponse;
+    const data: TMDBUpcomingResponse = response.data as TMDBUpcomingResponse;
 
     return {
       code: 200,
       list: data.results,
     };
-  } catch (error) {
-    console.error('获取 TMDB 即将上映电影失败:', error);
+  } catch {
+    console.error('获取 TMDB 即将上映电影失败:');
     return { code: 500, list: [] };
   }
 }
@@ -168,25 +134,25 @@ export async function getTMDBUpcomingTVShows(
     }
 
     // 使用 on_the_air 接口获取正在播出的电视剧
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/tv/on_the_air?api_key=${actualKey}&language=zh-CN&page=${page}`;
+
+    const url = `/3/tv/on_the_air?language=zh-CN&page=${page}`;
 
     // 使用统一的 fetch 函数
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB TV API 请求失败:', response.status, response.statusText);
+      console.error('TMDB TV API 请求失败:', response.status);
       return { code: response.status, list: [] };
     }
 
-    const data: TMDBTVAiringTodayResponse = await response.json() as TMDBTVAiringTodayResponse;
+    const data: TMDBTVAiringTodayResponse = response.data as TMDBTVAiringTodayResponse;
 
     return {
       code: 200,
       list: data.results,
     };
-  } catch (error) {
-    console.error('获取 TMDB 正在播出电视剧失败:', error);
+  } catch {
+    console.error('获取 TMDB 正在播出电视剧失败:');
     return { code: 500, list: [] };
   }
 }
@@ -267,8 +233,8 @@ export async function getTMDBUpcomingContent(
       code: 200,
       list: allContent,
     };
-  } catch (error) {
-    console.error('获取 TMDB 即将上映内容失败:', error);
+  } catch {
+    console.error('获取 TMDB 即将上映内容失败:');
     return { code: 500, list: [] };
   }
 }
@@ -295,16 +261,15 @@ export async function getTMDBVideos(
       return null;
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/${mediaType}/${mediaId}/videos?api_key=${actualKey}`;
+    const url = `/3/${mediaType}/${mediaId}/videos`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
       return null;
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
     const videos = data.results || [];
 
     // 只查找YouTube预告片
@@ -313,8 +278,8 @@ export async function getTMDBVideos(
     );
 
     return trailer?.key || null;
-  } catch (error) {
-    console.error('获取 TMDB 视频失败:', error);
+  } catch {
+    console.error('获取 TMDB 视频失败:');
     return null;
   }
 }
@@ -352,17 +317,16 @@ export async function getTMDBVideoList(
       return { code: 400, videos: [] };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
     // 一次性请求中文、英文和未标语言视频，避免按语言多次请求。
     // TMDB videos 接口支持 include_video_language 传逗号分隔的多个 ISO-639-1 值。
-    const url = `${baseUrl}/3/${mediaType}/${mediaId}/videos?api_key=${actualKey}&include_video_language=zh,en,null`;
-    const response = await universalFetch(url, proxy);
+    const url = `/3/${mediaType}/${mediaId}/videos?include_video_language=zh,en,null`;
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
       return { code: response.status, videos: [] };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
     const videoMap = new Map<string, TMDBVideoItem>();
     (data.results || [])
       .filter((video: any) => video?.site === 'YouTube' && video?.key)
@@ -399,8 +363,8 @@ export async function getTMDBVideoList(
       code: 200,
       videos,
     };
-  } catch (error) {
-    console.error('获取 TMDB 视频列表失败:', error);
+  } catch {
+    console.error('获取 TMDB 视频列表失败:');
     return { code: 500, videos: [] };
   }
 }
@@ -424,17 +388,17 @@ export async function getTMDBTrendingContent(
     }
 
     // 获取本周热门内容（电影+电视剧）
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/trending/all/week?api_key=${actualKey}&language=zh-CN`;
 
-    const response = await universalFetch(url, proxy);
+    const url = `/3/trending/all/week?language=zh-CN`;
+
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB Trending API 请求失败:', response.status, response.statusText);
+      console.error('TMDB Trending API 请求失败:', response.status);
       return { code: response.status, list: [] };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     // 转换为统一格式，只保留有backdrop_path的项目（用于轮播图）
     const items: TMDBItem[] = data.results
@@ -456,31 +420,10 @@ export async function getTMDBTrendingContent(
       code: 200,
       list: items,
     };
-  } catch (error) {
-    console.error('获取 TMDB 热门内容失败:', error);
+  } catch {
+    console.error('获取 TMDB 热门内容失败:');
     return { code: 500, list: [] };
   }
-}
-
-/**
- * 获取 TMDB 图片完整 URL
- * @param path - 图片路径
- * @param size - 图片尺寸，默认 w500
- * @returns 完整的图片 URL
- */
-export function getTMDBImageUrl(
-  path: string | null,
-  size = 'w500'
-): string {
-  if (!path) return '';
-
-  // 如果已经是完整的 URL (http:// 或 https://),直接返回
-  if (path.startsWith('http://') || path.startsWith('https://')) {
-    return path;
-  }
-
-  const baseUrl = getTmdbImageBaseUrl();
-  return `${baseUrl}/t/p/${size}${path}`;
 }
 
 /**
@@ -551,24 +494,23 @@ export async function searchTMDBMulti(
       return { code: 400, results: [] };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/search/multi?api_key=${actualKey}&language=zh-CN&query=${encodeURIComponent(query)}&page=1`;
+    const url = `/3/search/multi?language=zh-CN&query=${encodeURIComponent(query)}&page=1`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB Search API 请求失败:', response.status, response.statusText);
+      console.error('TMDB Search API 请求失败:', response.status);
       return { code: response.status, results: [] };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     return {
       code: 200,
       results: data.results || [],
     };
-  } catch (error) {
-    console.error('搜索 TMDB 内容失败:', error);
+  } catch {
+    console.error('搜索 TMDB 内容失败:');
     return { code: 500, results: [] };
   }
 }
@@ -593,24 +535,23 @@ export async function getTMDBMovieRecommendations(
       return { code: 400, results: [] };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/movie/${movieId}/recommendations?api_key=${actualKey}&language=zh-CN&page=1`;
+    const url = `/3/movie/${movieId}/recommendations?language=zh-CN&page=1`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB Movie Recommendations API 请求失败:', response.status, response.statusText);
+      console.error('TMDB Movie Recommendations API 请求失败:', response.status);
       return { code: response.status, results: [] };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     return {
       code: 200,
       results: data.results || [],
     };
-  } catch (error) {
-    console.error('获取 TMDB 电影推荐失败:', error);
+  } catch {
+    console.error('获取 TMDB 电影推荐失败:');
     return { code: 500, results: [] };
   }
 }
@@ -635,24 +576,23 @@ export async function getTMDBTVRecommendations(
       return { code: 400, results: [] };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/tv/${tvId}/recommendations?api_key=${actualKey}&language=zh-CN&page=1`;
+    const url = `/3/tv/${tvId}/recommendations?language=zh-CN&page=1`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB TV Recommendations API 请求失败:', response.status, response.statusText);
+      console.error('TMDB TV Recommendations API 请求失败:', response.status);
       return { code: response.status, results: [] };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     return {
       code: 200,
       results: data.results || [],
     };
-  } catch (error) {
-    console.error('获取 TMDB 电视剧推荐失败:', error);
+  } catch {
+    console.error('获取 TMDB 电视剧推荐失败:');
     return { code: 500, results: [] };
   }
 }
@@ -677,24 +617,23 @@ export async function getTMDBMovieDetails(
       return { code: 400, details: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/movie/${movieId}?api_key=${actualKey}&language=zh-CN`;
+    const url = `/3/movie/${movieId}?language=zh-CN`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB API 请求失败:', response.status, response.statusText);
+      console.error('TMDB API 请求失败:', response.status);
       return { code: response.status, details: null };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     return {
       code: 200,
       details: data,
     };
-  } catch (error) {
-    console.error('获取 TMDB 电影详情失败:', error);
+  } catch {
+    console.error('获取 TMDB 电影详情失败:');
     return { code: 500, details: null };
   }
 }
@@ -719,24 +658,23 @@ export async function getTMDBTVDetails(
       return { code: 400, details: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/tv/${tvId}?api_key=${actualKey}&language=zh-CN`;
+    const url = `/3/tv/${tvId}?language=zh-CN`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB API 请求失败:', response.status, response.statusText);
+      console.error('TMDB API 请求失败:', response.status);
       return { code: response.status, details: null };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     return {
       code: 200,
       details: data,
     };
-  } catch (error) {
-    console.error('获取 TMDB 电视剧详情失败:', error);
+  } catch {
+    console.error('获取 TMDB 电视剧详情失败:');
     return { code: 500, details: null };
   }
 }
@@ -763,24 +701,23 @@ export async function getTMDBCredits(
       return { code: 400, credits: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/${mediaType}/${mediaId}/credits?api_key=${actualKey}&language=zh-CN`;
+    const url = `/3/${mediaType}/${mediaId}/credits?language=zh-CN`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB Credits API 请求失败:', response.status, response.statusText);
+      console.error('TMDB Credits API 请求失败:', response.status);
       return { code: response.status, credits: null };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     return {
       code: 200,
       credits: data,
     };
-  } catch (error) {
-    console.error('获取 TMDB 演职人员信息失败:', error);
+  } catch {
+    console.error('获取 TMDB 演职人员信息失败:');
     return { code: 500, credits: null };
   }
 }
@@ -807,24 +744,23 @@ export async function getTMDBImages(
       return { code: 400, images: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/${mediaType}/${mediaId}/images?api_key=${actualKey}`;
+    const url = `/3/${mediaType}/${mediaId}/images`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB Images API 请求失败:', response.status, response.statusText);
+      console.error('TMDB Images API 请求失败:', response.status);
       return { code: response.status, images: null };
     }
 
-    const data: any = await response.json();
+    const data: any = response.data;
 
     return {
       code: 200,
       images: data,
     };
-  } catch (error) {
-    console.error('获取 TMDB 图片信息失败:', error);
+  } catch {
+    console.error('获取 TMDB 图片信息失败:');
     return { code: 500, images: null };
   }
 }

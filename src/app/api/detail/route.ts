@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getAuthInfoFromCookie } from '@/lib/auth';
-import { getAvailableApiSites, getCacheTime } from '@/lib/config';
+import { getAvailableApiSites } from '@/lib/config';
 import { getDetailFromApi } from '@/lib/downstream';
+import { EPISODE_RESPONSE_HEADERS } from '@/lib/episode-freshness';
 import {
   executeSavedSourceScript,
   normalizeScriptDetailResult,
@@ -61,7 +62,7 @@ export async function GET(request: NextRequest) {
         result: detailExecution.result,
       });
 
-      return NextResponse.json(normalized);
+      return NextResponse.json(normalized, { headers: EPISODE_RESPONSE_HEADERS });
     } catch (error) {
       return NextResponse.json(
         { error: (error as Error).message },
@@ -90,15 +91,8 @@ export async function GET(request: NextRequest) {
       proxyMode: apiSite.proxyMode || false,
     };
 
-    const cacheTime = await getCacheTime();
-
     return NextResponse.json(resultWithProxy, {
-      headers: {
-        'Cache-Control': `public, max-age=${cacheTime}, s-maxage=${cacheTime}`,
-        'CDN-Cache-Control': `public, s-maxage=${cacheTime}`,
-        'Vercel-CDN-Cache-Control': `public, s-maxage=${cacheTime}`,
-        'Netlify-Vary': 'query',
-      },
+      headers: EPISODE_RESPONSE_HEADERS,
     });
   } catch (error) {
     return NextResponse.json(

@@ -31,77 +31,58 @@ const cronPassword = (process.env.CRON_PASSWORD || '').trim();
 // 直接在当前进程中启动 standalone Server（`server.js`）
 require('./server.js');
 
-// 每 1 秒轮询一次，直到请求成功
-const TARGET_URL = `http://${process.env.HOSTNAME || 'localhost'}:${process.env.PORT || 3000
-  }/login`;
+// Probe the same listener as server.js. Do not send cron credentials to a public hostname.
+const bind = process.env.NTV_BIND_ADDRESS || '0.0.0.0';
+const localHost =
+  bind === '0.0.0.0' ? '127.0.0.1' : bind === '::' ? '::1' : bind;
+const authority = localHost.includes(':') ? '[' + localHost + ']' : localHost;
+const origin = 'http://' + authority + ':' + (process.env.PORT || 3000);
 
-const intervalId = setInterval(() => {
-  console.log(`Fetching ${TARGET_URL} ...`);
-
-  const req = http.get(TARGET_URL, (res) => {
-    // 当返回 2xx 状态码时认为成功，然后停止轮询
-    if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-      console.log('Server is up, stop polling.');
-      clearInterval(intervalId);
-
-      if (!cronPassword) {
-        console.warn('[cron] CRON_PASSWORD 未设置：内置每小时定时任务已停用。');
-        console.warn(
-          '[cron] /api/cron 在未配置口令时同样拒绝请求；设置 CRON_PASSWORD 后重启即可恢复。'
-        );
-        return;
-      }
-
-      setTimeout(() => {
-        // 服务器启动后，立即执行一次 cron 任务
-        executeCronJob();
-      }, 3000);
-
-      // 然后设置每小时执行一次 cron 任务
-      setInterval(() => {
-        executeCronJob();
-      }, 60 * 60 * 1000); // 每小时执行一次
+function waitForServer() {
+  // Next may still be preparing its routes on a cold start. Never overlap probes
+  // or register two jobs if timeout, response and error notifications race.
+  let settled = false;
+  const finish = (ready) => {
+    if (settled) return;
+    settled = true;
+    if (!ready) {
+      setTimeout(waitForServer, 1000);
+      return;
     }
+    if (!cronPassword) {
+      console.warn('[cron] CRON_PASSWORD 未设置，内置每小时任务已停用。');
+      return;
+    }
+    setTimeout(executeCronJob, 3000);
+    setInterval(executeCronJob, 60 * 60 * 1000);
+  };
+  const req = http.get(origin + '/login', (res) => {
+    res.once('error', () => finish(false));
+    res.once('end', () =>
+      finish(res.statusCode >= 200 && res.statusCode < 300)
+    );
+    res.resume();
   });
-
+  req.once('error', () => finish(false));
   req.setTimeout(2000, () => {
+    finish(false);
     req.destroy();
   });
-}, 1000);
+}
 
-// 执行 cron 任务的函数
+setTimeout(waitForServer, 1000);
+
 function executeCronJob() {
-  // 未配置口令时不做任何定时请求（启动时已打印停用提示）
-  if (!cronPassword) return;
-
-  const cronUrl = `http://${process.env.HOSTNAME || 'localhost'}:${process.env.PORT || 3000
-    }/api/cron/${cronPassword}`;
-
-  // 不要把口令打进日志
-  console.log('Executing internal cron job ...');
-
-  const req = http.get(cronUrl, (res) => {
-    let data = '';
-
-    res.on('data', (chunk) => {
-      data += chunk;
+  const url = origin + '/api/cron/' + encodeURIComponent(cronPassword);
+  const req = http.get(url, (res) => {
+    res.once('error', () => console.error('[cron] Response interrupted'));
+    res.once('end', () => {
+      const ok = res.statusCode >= 200 && res.statusCode < 300;
+      if (ok) console.log('[cron] Completed', res.statusCode);
+      else console.error('[cron] Failed', res.statusCode);
     });
-
-    res.on('end', () => {
-      if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-        console.log('Cron job executed successfully:', data);
-      } else {
-        console.error('Cron job failed:', res.statusCode, data);
-      }
-    });
+    res.resume();
   });
-
-  req.on('error', (err) => {
-    console.error('Error executing cron job:', err);
-  });
-
-  req.setTimeout(30000, () => {
-    console.error('Cron job timeout');
-    req.destroy();
-  });
+  req.once('error', () => console.error('[cron] Internal request failed'));
+  req.setTimeout(30000, () => req.destroy());
 }

@@ -1,6 +1,13 @@
+.work/
 .env
 .env.*
 .env*.local
+**/.env*
+**/*.env
+**/secrets/
+**/*.key
+**/*.pem
+**/*.bundle
 .git/
 .agents/
 .cindy-worktrees/

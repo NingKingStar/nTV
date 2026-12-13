@@ -24,6 +24,7 @@ pub enum Mode {
     #[default]
     None,
     Demo,
+    Guest,
     Real,
 }
 
@@ -37,12 +38,91 @@ pub struct Session {
     pub token: String,
     pub expired: bool,
     pub connecting: bool,
+    pub tv_mode: bool,
+    pub server_downloads: bool,
+    pub chat: crate::ai_chat::Access,
     pub profile: String,
     /// Bumped when the session changes, so late answers can be dropped.
     pub generation: u64,
 }
 
+pub fn public_catalog_base(base: &str) -> bool {
+    option_env!("MOONTV_DESKTOP_GUEST_BASE").is_some_and(|value| {
+        !value.is_empty() && value.trim_end_matches('/') == base.trim_end_matches('/')
+    })
+}
+
+#[derive(Clone, Default)]
+struct PendingGuestPlay(Option<(String, GuestPlayback)>);
+
+#[derive(Clone, PartialEq)]
+enum GuestPlayback {
+    Catalog(Box<Candidate>, usize, bool),
+    Address(String),
+}
+
+#[derive(Clone, Default)]
+pub struct GuestLogin {
+    pub open: bool,
+    pub error: String,
+}
+
+pub fn guest_login() -> Signal<GuestLogin> {
+    global::<GuestLogin>()
+}
+
+pub fn open_guest_login() {
+    close_search_panel();
+    guest_login().set(GuestLogin {
+        open: true,
+        error: String::new(),
+    });
+}
+
+pub fn close_guest_login() {
+    cancel_login_request();
+    global::<PendingGuestPlay>().set(Default::default());
+    guest_login().set(Default::default());
+}
+
+pub fn submit_login(base: String, user: String, pass: String) {
+    let mut current = session().get_untracked();
+    if current.connecting {
+        return;
+    }
+    let mut request = login_request().get_untracked();
+    request.active = true;
+    request.attempt = request.attempt.wrapping_add(1);
+    request.base = base;
+    request.user = user;
+    request.pass = pass;
+    current.connecting = true;
+    if !guest_login().get_untracked().open {
+        current.generation += 1;
+    }
+    session().set(current);
+    guest_login().update(|dialog| dialog.error.clear());
+    login_request().set(request);
+}
+
+pub fn cancel_login_request() {
+    login_request().update(|request| {
+        request.active = false;
+        request.attempt = request.attempt.wrapping_add(1);
+        request.pass.clear();
+    });
+    session().update(|current| current.connecting = false);
+    connect_draft().update(|draft| draft.password.clear());
+}
+
 impl Session {
+    pub fn guest(&self) -> bool {
+        self.mode == Mode::Guest
+    }
+    pub fn can_browse(&self) -> bool {
+        self.connected() || self.guest()
+    }
+
     pub fn demo(&self) -> bool {
         self.mode == Mode::Demo
     }
@@ -97,14 +177,36 @@ impl Session {
 pub enum Route {
     Connect,
     Home,
+    Following,
+    Channel(MediaKind),
     Discover,
+    Editorial,
     Sources,
     Duanju,
     Search,
     Detail(Work),
+    WorkInfo(String, String),
     Player,
     Favorites,
     History,
+    Downloads,
+    Offline,
+    Register(String),
+    ScanLogin(String, bool),
+    Chat(Option<(String, String, usize)>),
+    Account,
+    Admin,
+    AdminSettings,
+    AdminAccess(Option<String>),
+    AdminCatalog,
+    AdminDocument,
+    AdminScripts,
+    Rooms,
+    Television,
+    AdminDevices(String),
+    Live,
+    Station(String, String),
+    Inbox,
     Settings,
 }
 
@@ -113,14 +215,35 @@ impl Route {
         match self {
             Route::Connect => "connect",
             Route::Home => "home",
+            Route::Following => "following",
+            Route::Channel(kind) => kind.key(),
             Route::Discover => "discover",
+            Route::Editorial => "editorial",
             Route::Sources => "sources",
             Route::Duanju => "duanju",
             Route::Search => "search",
             Route::Detail(_) => "detail",
+            Route::WorkInfo(_, _) => "work-info",
             Route::Player => "player",
             Route::Favorites => "favorites",
             Route::History => "history",
+            Route::Register(_) => "register",
+            Route::ScanLogin(_, _) => "scan-login",
+            Route::Account => "account",
+            Route::Admin => "admin",
+            Route::AdminSettings => "admin-settings",
+            Route::AdminAccess(_) => "admin-access",
+            Route::AdminCatalog => "admin-catalog",
+            Route::Rooms => "watch-rooms",
+            Route::Television => "television",
+            Route::AdminScripts => "admin-scripts",
+            Route::AdminDocument => "admin-document",
+            Route::AdminDevices(_) => "admin-devices",
+            Route::Live | Route::Station(_, _) => "live",
+            Route::Offline => "offline",
+            Route::Downloads => "downloads",
+            Route::Inbox => "inbox",
+            Route::Chat(_) => "ai-chat",
             Route::Settings => "settings",
         }
     }
@@ -129,14 +252,35 @@ impl Route {
         match self {
             Route::Connect => "连接",
             Route::Home => "首页",
+            Route::Following => "你正在追",
+            Route::Channel(kind) => kind.label(),
             Route::Discover => "发现",
+            Route::Editorial => "专题推荐",
             Route::Sources => "单源",
             Route::Duanju => "短剧",
             Route::Search => "搜索",
             Route::Detail(_) => "详情",
+            Route::WorkInfo(_, _) => "作品资料",
             Route::Player => "播放",
             Route::Favorites => "收藏",
             Route::History => "历史",
+            Route::Register(_) => "注册",
+            Route::ScanLogin(_, _) => "扫码登录",
+            Route::Account => "账号管理",
+            Route::Admin => "实例管理",
+            Route::AdminSettings => "实例配置",
+            Route::AdminAccess(_) => "账号权限",
+            Route::AdminCatalog => "实例目录",
+            Route::Rooms => "观影室",
+            Route::Television => "电视设备",
+            Route::AdminScripts => "片源脚本",
+            Route::AdminDocument => "目录配置与订阅",
+            Route::AdminDevices(_) => "账号设备",
+            Route::Live | Route::Station(_, _) => "电视直播",
+            Route::Offline => "本机下载",
+            Route::Downloads => "实例下载",
+            Route::Inbox => "站内通知",
+            Route::Chat(_) => "AI 问片",
             Route::Settings => "设置",
         }
     }
@@ -144,11 +288,14 @@ impl Route {
     pub fn nav_key(&self) -> Option<&'static str> {
         match self {
             Route::Home => Some("home"),
-            Route::Discover => Some("discover"),
+            Route::Following => Some("following"),
+            Route::Channel(kind) => Some(kind.key()),
+            Route::Discover | Route::Editorial => Some("discover"),
             Route::Sources => Some("sources"),
             Route::Duanju => Some("duanju"),
             Route::Favorites => Some("favorites"),
             Route::History => Some("history"),
+            Route::Live | Route::Station(_, _) => Some("live"),
             Route::Settings => Some("settings"),
             _ => None,
         }
@@ -215,6 +362,7 @@ pub enum LoadPhase {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchState {
+    pub discovery_item: Option<Item>,
     pub draft: String,
     pub query: String,
     pub phase: LoadPhase,
@@ -252,6 +400,7 @@ pub struct SourceLog {
 impl Default for SearchState {
     fn default() -> Self {
         Self {
+            discovery_item: None,
             draft: String::new(),
             query: String::new(),
             phase: LoadPhase::Idle,
@@ -328,6 +477,7 @@ impl Default for DiscoverState {
 /// and an optional source-scoped search.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceBrowseState {
+    pub special: bool,
     pub sites: Vec<Site>,
     pub sites_phase: LoadPhase,
     pub sites_error: String,
@@ -350,12 +500,15 @@ pub struct SourceBrowseState {
     pub searching: bool,
     pub keyword: String,
     pub search_input: String,
+    pub guest_search_items: Vec<source_browse::Item>,
+    pub guest_search_ready: bool,
 }
 
 impl Default for SourceBrowseState {
     fn default() -> Self {
         Self {
             sites: Vec::new(),
+            special: false,
             sites_phase: LoadPhase::Idle,
             sites_error: String::new(),
             sites_generation: 0,
@@ -377,6 +530,8 @@ impl Default for SourceBrowseState {
             searching: false,
             keyword: String::new(),
             search_input: String::new(),
+            guest_search_items: Vec::new(),
+            guest_search_ready: false,
         }
     }
 }
@@ -465,6 +620,11 @@ pub struct PlayTrace {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueItem {
+    backup: Option<BackupEpisode>,
+    /// Network source to try once if an instance download was removed.
+    pub network_fallback: Option<String>,
+    pub original_url: Option<String>,
+    pub subtitles: Vec<crate::model::SubtitleSource>,
     pub index: usize,
     pub title: String,
     pub url: String,
@@ -487,6 +647,9 @@ pub struct PlayerState {
     pub queue: Vec<QueueItem>,
     pub index: usize,
     pub load_token: u64,
+    pub quality: Option<(u64, String, String)>,
+    warmed: Option<(u64, String)>,
+    pub pending_media_seek: Option<(u64, f64)>,
     pub playing: bool,
     pub position: f64,
     pub duration: f64,
@@ -511,6 +674,7 @@ pub struct PlayerState {
     pub intro_skipped: bool,
     /// One diagnostic line per load: why the intro window did or did not fire.
     pub intro_probe_logged: bool,
+    pub work_skips: crate::model::WorkSkips,
     /// Sources already tried for this episode after media errors. Reset when
     /// a new episode/source is started manually.
     pub fallback_tried: Vec<String>,
@@ -523,6 +687,9 @@ pub enum PanelTab {
     #[default]
     Episodes,
     Sources,
+    Subtitles,
+    Comments,
+    Chat,
 }
 
 impl Default for PlayerState {
@@ -533,6 +700,9 @@ impl Default for PlayerState {
             queue: Vec::new(),
             index: 0,
             load_token: 0,
+            quality: None,
+            warmed: None,
+            pending_media_seek: None,
             playing: false,
             position: 0.0,
             duration: 0.0,
@@ -552,6 +722,7 @@ impl Default for PlayerState {
             notice: String::new(),
             intro_skipped: false,
             intro_probe_logged: false,
+            work_skips: Default::default(),
             fallback_tried: Vec::new(),
             fallback_error: String::new(),
         }
@@ -564,6 +735,18 @@ impl PlayerState {
     }
 
     pub fn url(&self) -> String {
+        if let Some((token, _, url)) = &self.quality
+            && *token == self.load_token
+            && !url.is_empty()
+        {
+            return url.clone();
+        }
+
+        if let Some((generation, url)) = &self.warmed
+            && *generation == self.load_token
+        {
+            return url.clone();
+        }
         self.current()
             .map(|item| item.url.clone())
             .unwrap_or_default()
@@ -575,12 +758,17 @@ impl PlayerState {
             .unwrap_or_default()
     }
 
-    pub fn can_next(&self) -> bool {
-        self.index + 1 < self.queue.len()
+    pub(crate) fn adjacent(&self, forward: bool) -> Option<usize> {
+        let config = settings().get().episode_filter;
+        let show = config.matcher();
+        if forward {
+            (self.index + 1..self.queue.len()).find(|&i| show(&self.queue[i].title))
+        } else {
+            (0..self.index).rev().find(|&i| show(&self.queue[i].title))
+        }
     }
-
-    pub fn can_prev(&self) -> bool {
-        self.index > 0
+    pub fn can_next(&self) -> bool {
+        self.adjacent(true).is_some()
     }
 
     pub fn progress(&self) -> f32 {
@@ -758,9 +946,12 @@ pub fn install_login_worker() {
         let base = request.base.clone();
         let user = request.user.clone();
         let pass = request.pass.clone();
+        let generation = session().get_untracked().generation;
         spawn_global(async move {
-            let result = api::login(&base, &user, &pass).await;
-            if login_request().get().attempt != attempt {
+            let result = api::authenticate(&base, &user, &pass).await;
+            if login_request().get().attempt != attempt
+                || session().get_untracked().generation != generation
+            {
                 return;
             }
             let mut request = login_request().get();
@@ -771,11 +962,35 @@ pub fn install_login_worker() {
             state.connecting = false;
             session().set(state);
             match result {
-                Ok(login) => begin_real_session(base, login.username, login.token),
+                Ok(login) => {
+                    crate::api_transport::install(&base, &login.token, &login.storage);
+                    begin_real_session(
+                        base,
+                        login.username,
+                        login.token,
+                        login.server_downloads,
+                        login.tv_mode,
+                        login.chat,
+                    )
+                }
                 Err(why) => {
+                    if guest_login().get_untracked().open {
+                        guest_login().update(|dialog| {
+                            dialog.error = if why.is_auth() {
+                                "用户名或密码错误".into()
+                            } else {
+                                why.message()
+                            };
+                        });
+                        return;
+                    }
                     if why.is_auth() {
                         let mut state = session().get();
                         state.expired = true;
+                        if public_catalog_base(&state.base) {
+                            state.mode = Mode::Guest;
+                        }
+                        state.username.clear();
                         session().set(state);
                     }
                     toast(why.message(), ToastTone::Error);
@@ -793,13 +1008,56 @@ pub fn route() -> Route {
     nav().get().route
 }
 
+fn clear_legacy_demo_startup(stored: &mut Settings, official: bool) -> bool {
+    if official && stored.demo_active {
+        stored.demo_active = false;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn official_upgrade_only_clears_legacy_demo_startup() {
+    let mut settings = Settings {
+        instance: "https://self-hosted.example/".to_owned(),
+        last_username: "viewer-fixture".to_owned(),
+        demo_active: true,
+        volume: 0.37,
+        ..Settings::default()
+    };
+    let mut expected = serde_json::to_value(&settings).unwrap();
+    assert!(!clear_legacy_demo_startup(&mut settings, false));
+    assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+    assert!(clear_legacy_demo_startup(&mut settings, true));
+    expected["demo_active"] = serde_json::Value::Bool(false);
+    assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+    assert!(!clear_legacy_demo_startup(&mut settings, true));
+}
+
 /// Loads persisted settings and library once and chooses the first screen.
 pub fn bootstrap() {
     if global::<Booted>().get().0 {
         return;
     }
     global::<Booted>().set(Booted(true));
-    let stored = load_settings();
+    let mut stored = load_settings();
+    if clear_legacy_demo_startup(&mut stored, crate::visual_preview::official()) {
+        save_settings(&stored);
+    }
+    migrate_official_tunnel(&mut stored);
+    let trial_first_launch = crate::visual_preview::trial()
+        && Storage::get_item("moontv.nsh.appearance-trial.started").is_none();
+    if trial_first_launch && !public_catalog_base(crate::model::DEFAULT_INSTANCE) {
+        let _ = Storage::set_item("moontv.nsh.appearance-trial.started", "1");
+        stored.demo_active = true;
+        save_settings(&stored);
+    } else if !crate::visual_preview::official()
+        && crate::visual_preview::isolated()
+        && !crate::visual_preview::trial()
+    {
+        stored.demo_active = true;
+    }
     settings().set(stored.clone());
     player_top_chrome().set(PlayerTopChrome(true));
     player_bottom_chrome().set(PlayerBottomChrome(true));
@@ -808,7 +1066,11 @@ pub fn bootstrap() {
     } else {
         profile_for(&stored.instance, &stored.last_username)
     };
-    library().set(load_library(&profile));
+    let mut loaded = load_library(&profile);
+    if stored.demo_active {
+        crate::visual_preview::seed_progress(&mut loaded);
+    }
+    library().set(loaded);
     let mut state = Session {
         profile,
         base: stored.instance.clone(),
@@ -824,6 +1086,22 @@ pub fn bootstrap() {
             route: Route::Home,
             stack: Vec::new(),
         });
+    } else if public_catalog_base(if stored.instance.is_empty() {
+        crate::model::DEFAULT_INSTANCE
+    } else {
+        &stored.instance
+    }) {
+        if state.base.is_empty() {
+            state.base = format!("{}/", crate::model::DEFAULT_INSTANCE.trim_end_matches('/'));
+        }
+        state.mode = Mode::Guest;
+        state.profile = "guest".into();
+        state.username.clear();
+        library().set(Default::default());
+        nav().set(Nav {
+            route: Route::Home,
+            stack: vec![],
+        });
     } else if !stored.instance.is_empty() {
         state.mode = Mode::None;
         nav().set(Nav {
@@ -838,6 +1116,12 @@ pub fn bootstrap() {
             stack: Vec::new(),
         });
     }
+    let boot_mode = match state.mode {
+        Mode::None => "connect",
+        Mode::Demo => "demo",
+        Mode::Guest => "guest",
+        Mode::Real => "real",
+    };
     session().set(state);
     if !stored.demo_active && !stored.instance.is_empty() {
         restore_session();
@@ -845,12 +1129,29 @@ pub fn bootstrap() {
     logbook::event(
         "boot",
         serde_json::json!({
-            "mode": if stored.demo_active { "demo" } else { "real" },
+            "mode": boot_mode,
             "instance": logbook::safe_url(&stored.instance),
             "has_saved_instance": !stored.instance.is_empty(),
         }),
     );
     reset_search_history(&session().get().profile);
+}
+
+fn migrate_official_tunnel(stored: &mut Settings) {
+    const KEY: &str = "moontv.nsh.official-tunnel-migration.v1";
+    if crate::model::DEFAULT_INSTANCE != "https://118.89.182.235"
+        || !public_catalog_base(crate::model::DEFAULT_INSTANCE)
+        || Storage::get_item(KEY).is_some()
+    {
+        return;
+    }
+    if stored.instance.trim_end_matches('/') == "http://127.0.0.1:19300" {
+        crate::session_store::clear();
+        stored.instance = format!("{}/", crate::model::DEFAULT_INSTANCE);
+        stored.last_username.clear();
+        save_settings(stored);
+    }
+    let _ = Storage::set_item(KEY, "1");
 }
 
 /// Resumes the DPAPI-sealed session from the last run before asking for a
@@ -864,12 +1165,24 @@ fn restore_session() {
     }
     let mut state = session().get();
     state.connecting = true;
+    let generation = state.generation;
     session().set(state);
     spawn_global(async move {
-        let storage = api::server_config(&saved.base)
-            .await
-            .ok()
-            .and_then(|value| value["StorageType"].as_str().map(str::to_owned));
+        let config = api::server_config(&saved.base).await.ok();
+        if session().get_untracked().generation != generation {
+            return;
+        }
+        let chat = config
+            .as_ref()
+            .map(crate::ai_chat::Access::from_config)
+            .unwrap_or_default();
+        let downloads = config
+            .as_ref()
+            .is_some_and(|v| v["EnableOfflineDownload"] == true);
+        let tv_mode = config
+            .as_ref()
+            .is_some_and(|cfg| cfg["TVModeEnabled"].as_bool().unwrap_or(true));
+        let storage = config.and_then(|value| value["StorageType"].as_str().map(str::to_owned));
         let Some(storage) = storage else {
             let mut state = session().get();
             state.connecting = false;
@@ -888,8 +1201,18 @@ fn restore_session() {
             Err(error) if error.is_auth() => false,
             Err(_) => true,
         };
+        if session().get_untracked().generation != generation {
+            return;
+        }
         if usable {
-            begin_real_session(saved.base, saved.username, saved.token);
+            begin_real_session(
+                saved.base,
+                saved.username,
+                saved.token,
+                downloads,
+                tv_mode,
+                chat,
+            );
         } else {
             crate::session_store::clear();
             let mut state = session().get();
@@ -971,8 +1294,12 @@ pub fn go(route: Route) {
 
 pub fn back() {
     let mut value = nav().get();
+    if value.route == Route::Connect {
+        global::<PendingGuestPlay>().set(Default::default());
+        connect_draft().update(|draft| draft.password.clear());
+    }
     if !value.back() {
-        value.route = if session().get().demo() {
+        value.route = if session().get().demo() || session().get().can_browse() {
             Route::Home
         } else {
             Route::Connect
@@ -996,7 +1323,83 @@ pub fn open_search() {
     refresh_search_history(false);
 }
 
+fn reset_account_views() {
+    crate::ui::pages::cast_controls::reset();
+    search_state().update(|v| {
+        *v = SearchState {
+            generation: v.generation.wrapping_add(1),
+            suggestion_generation: v.suggestion_generation.wrapping_add(1),
+            ..Default::default()
+        }
+    });
+    discover_state().update(|v| {
+        *v = DiscoverState {
+            generation: v.generation.wrapping_add(1),
+            ..Default::default()
+        }
+    });
+    detail_state().update(|v| {
+        *v = DetailState {
+            generation: v.generation.wrapping_add(1),
+            ..Default::default()
+        }
+    });
+    source_browse_state().update(|v| {
+        *v = SourceBrowseState {
+            generation: v.generation.wrapping_add(1),
+            list_generation: v.list_generation.wrapping_add(1),
+            sites_generation: v.sites_generation.wrapping_add(1),
+            ..Default::default()
+        }
+    });
+    duanju_state().update(|v| {
+        *v = DuanjuState {
+            generation: v.generation.wrapping_add(1),
+            list_generation: v.list_generation.wrapping_add(1),
+            sites_generation: v.sites_generation.wrapping_add(1),
+            ..Default::default()
+        }
+    });
+    player().update(|v| {
+        *v = PlayerState {
+            load_token: v.load_token.wrapping_add(1),
+            auto_token: v.auto_token.wrapping_add(1),
+            ..Default::default()
+        }
+    });
+    if let Some(cache) = DETAIL_CACHE.get()
+        && let Ok(mut entries) = cache.lock()
+    {
+        entries.clear();
+    }
+}
+fn end_account_context(revoke: bool) {
+    reset_account_views();
+    crate::ui::pages::room_page::reset();
+    crate::offline::reset();
+    crate::relay::clear();
+    crate::session_store::clear();
+    if let Some(request) = crate::api_transport::take_logout()
+        && revoke
+    {
+        spawn_global(async move {
+            if crate::api_transport::raw(request, 10).await.is_err() {
+                logbook::event(
+                    "logout_unconfirmed",
+                    serde_json::json!({"local_credentials_cleared":true}),
+                );
+            }
+        });
+    }
+}
 pub fn enter_demo() {
+    if crate::visual_preview::official() {
+        return;
+    }
+    if session().get_untracked().connected() {
+        end_account_context(true);
+    }
+
     let mut state = session().get();
     state.mode = Mode::Demo;
     state.base = "demo".to_owned();
@@ -1008,6 +1411,8 @@ pub fn enter_demo() {
     state.generation += 1;
     session().set(state);
     let mut stored = settings().get();
+    let stored_demo_legacy = stored.demo_active;
+    crate::settings_sync::restore_profile("demo", &mut stored, stored_demo_legacy);
     stored.demo_active = true;
     stored.last_username = String::new();
     settings().set(stored.clone());
@@ -1023,11 +1428,14 @@ pub fn enter_demo() {
 }
 
 pub fn leave_session() {
-    crate::relay::clear();
-    crate::session_store::clear();
+    end_account_context(true);
     let mut state = session().get();
     let was_demo = state.mode == Mode::Demo;
-    state.mode = Mode::None;
+    state.mode = if public_catalog_base(&state.base) {
+        Mode::Guest
+    } else {
+        Mode::None
+    };
     state.token.clear();
     state.expired = false;
     state.connecting = false;
@@ -1044,15 +1452,36 @@ pub fn leave_session() {
         "session",
         serde_json::json!({"mode": "disconnected", "was_demo": was_demo}),
     );
-    go(Route::Connect);
+    library().set(Default::default());
+    if session().get_untracked().guest() {
+        home();
+    } else {
+        nav().set(Nav {
+            route: Route::Connect,
+            stack: vec![],
+        });
+    }
 }
 
 /// A successful login: the request token stays in memory, and a DPAPI-sealed
 /// copy is kept so the next launch can resume without the password.
-pub fn begin_real_session(base: String, username: String, token: String) {
+pub fn begin_real_session(
+    base: String,
+    username: String,
+    token: String,
+    downloads: bool,
+    tv_mode: bool,
+    chat: crate::ai_chat::Access,
+) {
+    reset_account_views();
     let profile = profile_for(&base, &username);
     let mut state = session().get();
     state.mode = Mode::Real;
+    state.chat = chat;
+    state.tv_mode = tv_mode;
+    state.server_downloads = downloads
+        && crate::api_transport::token_metadata(&token)
+            .is_some_and(|v| matches!(v["role"].as_str(), Some("owner" | "admin")));
     state.base = base.clone();
     state.username = username.clone();
     state.token = token;
@@ -1061,9 +1490,24 @@ pub fn begin_real_session(base: String, username: String, token: String) {
     state.profile = profile.clone();
     state.generation += 1;
     session().set(state);
+    crate::ui::pages::room_page::reset();
+    crate::offline::reset();
     crate::relay::configure(&base, &session().get().token);
-    crate::session_store::save(&base, &username, &session().get().token);
+    if api::sync_supported() {
+        crate::session_store::save(&base, &username, &session().get().token);
+    } else {
+        // The legacy bearer contains the shared instance password.
+        crate::session_store::clear();
+    }
+    connect_draft().update(|draft| draft.password.clear());
     let mut stored = settings().get();
+    let legacy = !stored.demo_active
+        && (crate::model::profile_for(&stored.instance, &stored.last_username) == profile
+            || (crate::visual_preview::official()
+                && stored.instance.is_empty()
+                && stored.last_username.is_empty()
+                && public_catalog_base(&base)));
+    crate::settings_sync::restore_profile(&profile, &mut stored, legacy);
     stored.instance = base.clone();
     stored.demo_active = false;
     stored.last_username = username.clone();
@@ -1073,11 +1517,50 @@ pub fn begin_real_session(base: String, username: String, token: String) {
     reset_search_history(&profile);
     let generation = session().get().generation;
     pull_instance_library(base.clone(), session().get().token.clone(), generation);
+    if session().get_untracked().server_downloads {
+        let owner = session().get_untracked();
+        spawn_global(async move {
+            if let Ok(rows) = crate::server_download::tasks(&owner.base, &owner.token).await
+                && session().get_untracked().generation == generation
+            {
+                remember_downloads(&rows);
+            }
+        });
+    }
     logbook::event(
         "session",
         serde_json::json!({"mode": "real", "instance": logbook::safe_url(&base), "user": short_hash(&username)}),
     );
+    guest_login().set(Default::default());
+    let pending = global::<PendingGuestPlay>().get_untracked().0;
+    global::<PendingGuestPlay>().set(Default::default());
     home();
+    if let Some((expected, intent)) = pending
+        && expected.trim_end_matches('/') == base.trim_end_matches('/')
+    {
+        let credentials = session().get_untracked().token;
+        spawn_global(async move {
+            let GuestPlayback::Catalog(item, index, portrait) = intent else {
+                if let GuestPlayback::Address(address) = intent
+                    && session().get_untracked().generation == generation
+                {
+                    let _ = play_address(&address);
+                }
+                return;
+            };
+            let answer = resolve_requested_episode(&base, &credentials, &item, index).await;
+            if !session().get_untracked().connected()
+                || session().get_untracked().generation != generation
+            {
+                return;
+            }
+            match answer {
+                Ok((detail, position)) => play_resolved_selection(detail, position, portrait),
+                Err(error) if error.is_auth() => session_expired(),
+                _ => toast("原选集暂不可播放", ToastTone::Error),
+            }
+        });
+    }
     toast(
         "已连接实例；密码与会话不会写入本机设置".to_owned(),
         ToastTone::Success,
@@ -1085,8 +1568,10 @@ pub fn begin_real_session(base: String, username: String, token: String) {
 }
 
 pub fn session_expired() {
-    crate::relay::clear();
-    crate::session_store::clear();
+    if !session().get_untracked().connected() {
+        return;
+    }
+    end_account_context(false);
     let mut state = session().get();
     if state.expired {
         return;
@@ -1096,6 +1581,12 @@ pub fn session_expired() {
     state.connecting = false;
     state.generation += 1;
     session().set(state);
+    library().set(Default::default());
+    if session().get_untracked().guest() {
+        home();
+    } else {
+        go(Route::Connect);
+    }
     logbook::event("session_expired", serde_json::json!({}));
     toast(
         "会话已过期，请回到设置重新登录".to_owned(),
@@ -1106,6 +1597,10 @@ pub fn session_expired() {
 pub fn update_settings(update: impl FnOnce(&mut Settings)) {
     let mut value = settings().get();
     update(&mut value);
+    let owner = session().get_untracked();
+    if owner.connected() || owner.demo() {
+        crate::settings_sync::save_profile(&owner.profile, &value);
+    }
     settings().set(value.clone());
     save_settings(&value);
 }
@@ -1146,16 +1641,17 @@ pub fn note_intro_probe(position: f64, duration: f64) {
     }
     state.intro_probe_logged = true;
     let settings = settings().get();
-    let target = crate::model::intro_skip_target(duration, settings.intro_seconds);
+    let intro = state.work_skips.intro.unwrap_or(settings.intro_seconds);
+    let target = crate::model::intro_skip_target(duration, intro);
     logbook::event(
         "intro_probe",
         serde_json::json!({
             "position": position,
             "duration": duration,
-            "intro": settings.intro_seconds,
+            "intro": intro,
             "auto": settings.auto_skip_intro,
             "target": target,
-            "in_window": crate::model::in_intro_window(position, duration, settings.intro_seconds),
+            "in_window": crate::model::in_intro_window(position, duration, intro),
             "resume_at": state.resume_at,
             "resume_done": state.resume_done,
             "phase": format!("{:?}", state.phase),
@@ -1170,8 +1666,15 @@ pub fn save_library_now() {
 }
 
 pub fn toggle_favorite(candidate: &Candidate) {
-    let key = candidate.key();
-    let entry = FavoriteEntry::from_candidate(candidate);
+    toggle_favorite_entry(FavoriteEntry::from_candidate(candidate));
+}
+pub fn toggle_favorite_entry(entry: FavoriteEntry) {
+    let owner = session().get_untracked();
+    if (!owner.connected() && !owner.demo()) || entry.source == api::PUBLIC_WORK {
+        toast("请在登录后的可用片源详情中收藏", ToastTone::Error);
+        return;
+    }
+    let key = entry.key.clone();
     let mut lib = library().get();
     let now = lib.toggle_favorite(entry.clone());
     if now && session().get().demo() {
@@ -1182,55 +1685,16 @@ pub fn toggle_favorite(candidate: &Candidate) {
     if now {
         toast(
             if session().get().demo() {
-                format!("已加入本机片单：{}（演示数据）", candidate.title)
+                format!("已加入本机片单：{}（演示数据）", entry.title)
             } else {
-                format!("已收藏：{}", candidate.title)
+                format!("已收藏：{}", entry.title)
             },
             ToastTone::Success,
         );
     } else {
-        toast(format!("已取消收藏：{}", candidate.title), ToastTone::Info);
+        toast(format!("已取消收藏：{}", entry.title), ToastTone::Info);
     }
-    let state = session().get();
-    if !state.demo() && state.connected() {
-        let base = state.base.clone();
-        let token = state.token.clone();
-        let generation = state.generation;
-        let key2 = key.clone();
-        spawn_global(async move {
-            let result = if now {
-                api::save_favorite(&base, &token, &entry).await
-            } else {
-                api::delete_favorite(&base, &token, &key2).await
-            };
-            if session().get().generation != generation {
-                return;
-            }
-            match result {
-                Ok(()) => {
-                    let mut lib = library().get();
-                    lib.set_synced(&key2, Some(true));
-                    library().set(lib);
-                    save_library_now();
-                    toast("实例已确认收藏变更".to_owned(), ToastTone::Success);
-                }
-                Err(error) => {
-                    let mut lib = library().get();
-                    lib.set_synced(&key2, Some(false));
-                    library().set(lib);
-                    save_library_now();
-                    if error.is_auth() {
-                        session_expired();
-                    } else {
-                        toast(
-                            format!("本机已更新，但实例同步失败：{}", error.message()),
-                            ToastTone::Error,
-                        );
-                    }
-                }
-            }
-        });
-    }
+    queue_favorite(key, now.then_some(entry));
 }
 
 pub fn remove_favorite(key: &str) {
@@ -1238,28 +1702,63 @@ pub fn remove_favorite(key: &str) {
     lib.remove_favorite(key);
     library().set(lib);
     save_library_now();
-    toast("已从本机片单移除".to_owned(), ToastTone::Info);
-    let state = session().get();
-    if !state.demo() && state.connected() {
-        let base = state.base.clone();
-        let token = state.token.clone();
-        let generation = state.generation;
-        let key = key.to_owned();
-        spawn_global(async move {
-            let result = api::delete_favorite(&base, &token, &key).await;
-            if session().get().generation != generation {
-                return;
+    toast("已从本机片单移除", ToastTone::Info);
+    queue_favorite(key.into(), None);
+}
+
+type FavoriteIntents = std::collections::VecDeque<(Session, String, Option<FavoriteEntry>)>;
+thread_local! {static FAVORITE_WRITES:std::cell::RefCell<FavoriteIntents>=const{std::cell::RefCell::new(FavoriteIntents::new())};}
+fn queue_favorite(key: String, entry: Option<FavoriteEntry>) {
+    let s = session().get_untracked();
+    if !s.connected() || !api::sync_supported() {
+        return;
+    }
+    let start = FAVORITE_WRITES.with_borrow_mut(|q| {
+        let start = q.is_empty();
+        q.push_back((s, key, entry));
+        start
+    });
+    if !start {
+        return;
+    }
+    spawn_global(async move {
+        while let Some((s, key, entry)) = FAVORITE_WRITES.with_borrow(|q| q.front().cloned()) {
+            if s.generation != session().get_untracked().generation {
+                FAVORITE_WRITES.with_borrow_mut(|q| q.pop_front());
+                continue;
+            }
+            let result = if let Some(e) = &entry {
+                api::save_favorite(&s.base, &s.token, e).await
+            } else {
+                api::delete_favorite(&s.base, &s.token, &key).await
+            };
+            let superseded = FAVORITE_WRITES.with_borrow_mut(|q| {
+                q.pop_front();
+                q.iter()
+                    .any(|(next, k, _)| next.generation == s.generation && *k == key)
+            });
+            if s.generation != session().get_untracked().generation || superseded {
+                continue;
+            }
+            let mut lib = library().get_untracked();
+            if lib.favorite(&key).map(|e| e.saved_at) != entry.as_ref().map(|e| e.saved_at) {
+                continue;
+            }
+            if entry.is_some() {
+                lib.set_synced(&key, Some(result.is_ok()));
+                library().set(lib);
+                save_library_now();
             }
             match result {
-                Ok(()) => toast("实例已确认移除".to_owned(), ToastTone::Success),
-                Err(error) if error.is_auth() => session_expired(),
-                Err(error) => toast(
-                    format!("本机已移除，但实例同步失败：{}", error.message()),
+                Ok(()) => toast("实例已确认收藏变更", ToastTone::Success),
+                Err(e) if e.is_auth() => session_expired(),
+                Err(e) => toast(
+                    format!("本机已更新，但实例同步失败：{}", e.message()),
                     ToastTone::Error,
                 ),
             }
-        });
-    }
+        }
+    });
 }
 
 pub fn refresh_favorites_from_instance() {
@@ -1274,21 +1773,27 @@ pub fn refresh_favorites_from_instance() {
     let base = state.base.clone();
     let token = state.token.clone();
     let generation = state.generation;
+    let before = library().get_untracked().favorites;
     spawn_global(async move {
-        match api::favorites(&base, &token).await {
-            Ok(mut entries) => {
+        let result = api::favorite_snapshot(&base, &token).await;
+        if session().get_untracked().generation != generation {
+            return;
+        }
+        match result {
+            Ok(entries) => {
                 if session().get().generation != generation {
                     return;
                 }
                 let mut lib = library().get();
-                for entry in entries.drain(..) {
-                    if !lib.is_favorite(&entry.key) {
-                        lib.favorites.push(entry);
-                    } else {
-                        lib.set_synced(&entry.key, Some(true));
-                    }
-                }
-                lib.favorites.sort_by_key(|f| std::cmp::Reverse(f.saved_at));
+                crate::model::merge_library_snapshot(
+                    &mut lib.favorites,
+                    &before,
+                    entries,
+                    |e| &e.key,
+                    |e| e.saved_at,
+                    |e| e.synced == Some(true),
+                );
+                lib.prune_favorite_groups();
                 library().set(lib);
                 save_library_now();
                 toast("已从实例刷新收藏".to_owned(), ToastTone::Success);
@@ -1322,6 +1827,10 @@ pub fn close_search_panel() {
 }
 
 pub fn run_search() {
+    run_search_item(None);
+}
+
+fn run_search_item(item: Option<Item>) {
     let mut state = search_state().get();
     if let Some(index) = state.suggestion_index
         && let Some(selected) = state.suggestions.get(index).cloned()
@@ -1334,6 +1843,7 @@ pub fn run_search() {
     state.generation += 1;
     let generation = state.generation;
     let query = state.draft.trim().to_string();
+    state.discovery_item = item;
     state.query = query.clone();
     state.error.clear();
     state.notice.clear();
@@ -1371,6 +1881,29 @@ pub fn run_search() {
         return;
     }
     let session_now = session().get();
+    if query.is_empty() {
+        return;
+    }
+    if session_now.guest() {
+        let session_generation = session_now.generation;
+        spawn_global(async move {
+            let result = api::guest_search(&session_now.base, &query).await;
+            if !still_current(generation, session_generation) {
+                return;
+            }
+            search_state().update(|state| match result {
+                Ok(items) => {
+                    state.works = crate::model::group_results(items);
+                    state.phase = LoadPhase::Ready;
+                }
+                Err(e) => {
+                    state.error = e.message();
+                    state.phase = LoadPhase::Error;
+                }
+            });
+        });
+        return;
+    }
     if !session_now.connected() {
         let mut state = search_state().get();
         state.phase = LoadPhase::Error;
@@ -1880,7 +2413,11 @@ pub fn refresh_search_history(force: bool) {
     let token = session_now.token.clone();
     let session_generation = session_now.generation;
     spawn_global(async move {
-        match api::search_history(&base, &token).await {
+        let result = api::search_history(&base, &token).await;
+        if session().get_untracked().generation != session_generation {
+            return;
+        }
+        match result {
             Ok(list) => {
                 if session().get().generation != session_generation {
                     return;
@@ -1947,7 +2484,11 @@ pub fn record_search_history(keyword: &str) {
     let session_generation = session_now.generation;
     let keyword = keyword.to_string();
     spawn_global(async move {
-        match api::add_search_history(&base, &token, &keyword).await {
+        let result = api::add_search_history(&base, &token, &keyword).await;
+        if session().get_untracked().generation != session_generation {
+            return;
+        }
+        match result {
             Ok(list) => {
                 if session().get().generation == session_generation {
                     persist_history(list);
@@ -1975,7 +2516,11 @@ pub fn remove_search_history(keyword: &str) {
     let session_generation = session_now.generation;
     let keyword = keyword.to_string();
     spawn_global(async move {
-        match api::delete_search_history(&base, &token, Some(&keyword)).await {
+        let result = api::delete_search_history(&base, &token, Some(&keyword)).await;
+        if session().get_untracked().generation != session_generation {
+            return;
+        }
+        match result {
             Ok(()) => {
                 if session().get().generation == session_generation {
                     toast("已删除这条搜索历史", ToastTone::Info);
@@ -2001,7 +2546,11 @@ pub fn clear_search_history() {
     let token = session_now.token.clone();
     let session_generation = session_now.generation;
     spawn_global(async move {
-        match api::delete_search_history(&base, &token, None).await {
+        let result = api::delete_search_history(&base, &token, None).await;
+        if session().get_untracked().generation != session_generation {
+            return;
+        }
+        match result {
             Ok(()) => {
                 if session().get().generation == session_generation {
                     toast("已清空搜索历史", ToastTone::Success);
@@ -2298,7 +2847,6 @@ pub fn discover_set_filter(key: &str, value: &str) {
         return;
     }
     state.filters.set(key, value);
-    state.items.clear();
     state.page = 0;
     state.has_more = false;
     state.phase = LoadPhase::Idle;
@@ -2313,7 +2861,6 @@ pub fn discover_set_filter(key: &str, value: &str) {
 pub fn discover_reset_filters() {
     let mut state = discover_state().get();
     state.filters = Filters::reset();
-    state.items.clear();
     state.page = 0;
     state.has_more = false;
     state.phase = LoadPhase::Idle;
@@ -2385,7 +2932,13 @@ pub fn discover_more() {
     let token = session_now.token.clone();
     let session_generation = session_now.generation;
     spawn_global(async move {
-        let result = api::discover(&base, &token, &query).await;
+        let result = crate::catalog_channels::movies(
+            &base,
+            &token,
+            &query,
+            &settings().get_untracked().channels,
+        )
+        .await;
         if !discover_current(generation, session_generation) {
             return;
         }
@@ -2483,7 +3036,12 @@ pub fn discover_load(replace: bool) {
     spawn_global(async move {
         match query {
             crate::discover::Query::Calendar => {
-                let result = api::bangumi_calendar(&base, &token).await;
+                let result = crate::catalog_channels::calendar(
+                    &base,
+                    &token,
+                    &settings().get_untracked().channels,
+                )
+                .await;
                 if !discover_current(generation, session_generation) {
                     return;
                 }
@@ -2515,7 +3073,13 @@ pub fn discover_load(replace: bool) {
                 }
             }
             query => {
-                let result = api::discover(&base, &token, &query).await;
+                let result = crate::catalog_channels::movies(
+                    &base,
+                    &token,
+                    &query,
+                    &settings().get_untracked().channels,
+                )
+                .await;
                 if !discover_current(generation, session_generation) {
                     return;
                 }
@@ -2536,7 +3100,6 @@ pub fn discover_load(replace: bool) {
                         if error.is_auth() {
                             session_expired();
                         }
-                        state.items.clear();
                         state.phase = LoadPhase::Error;
                         state.error = error.message();
                         discover_state().set(state);
@@ -2582,7 +3145,12 @@ fn discover_load_demo() {
 /// Opens a discovery card as a search: discovery has metadata but no playable
 /// source, so the next real step is aggregating the instance's sources.
 pub fn discover_open_item(item: &Item) {
-    search_for(item.title.clone());
+    let mut search = search_state().get();
+    search.draft = item.title.clone();
+    search.suggestion_index = None;
+    search.suggestion_generation += 1;
+    search_state().set(search);
+    run_search_item(Some(item.clone()));
 }
 
 // ---------------------------- source browsing ---------------------------
@@ -2619,14 +3187,50 @@ fn browse_work(item: &source_browse::Item) -> Work {
 }
 
 pub fn open_source_item(item: &source_browse::Item) {
-    open_detail(browse_work(item), Some(item.source.clone()));
+    let mut work = browse_work(item);
+    for c in &mut work.candidates {
+        c.special = source_browse_state().get_untracked().special;
+    }
+    open_detail(work, Some(item.source.clone()));
 }
 
 pub fn open_duanju_item(item: &source_browse::Item) {
     open_detail_duanju(browse_work(item), Some(item.source.clone()));
 }
 
+fn remember_source_scope(special: bool, sites: &[Site]) {
+    let mut lib = library().get_untracked();
+    let before = lib.special_sources.clone();
+    if special {
+        lib.special_sources
+            .extend(sites.iter().map(|s| s.key.clone()));
+    } else {
+        for site in sites {
+            lib.special_sources.remove(&site.key);
+        }
+    }
+    if before != lib.special_sources {
+        library().set(lib);
+        save_library_now();
+    }
+}
+
 pub fn open_sources() {
+    open_sources_scoped(false);
+}
+pub fn open_sources_scoped(special: bool) {
+    let special = special && special_sources_enabled();
+    source_browse_state().update(|s| {
+        if s.special != special {
+            *s = SourceBrowseState {
+                special,
+                sites_generation: s.sites_generation + 1,
+                generation: s.generation + 1,
+                list_generation: s.list_generation + 1,
+                ..Default::default()
+            };
+        }
+    });
     go(Route::Sources);
     let state = source_browse_state().get();
     if state.sites.is_empty() || state.sites_phase == LoadPhase::Error {
@@ -2638,8 +3242,18 @@ pub fn open_sources() {
     }
 }
 
+pub fn special_sources_enabled() -> bool {
+    Storage::get_item("moontv.nsh.special-sources").as_deref() == Some("true")
+}
+pub fn enable_special_sources(enabled: bool) {
+    let _ = Storage::set_item("moontv.nsh.special-sources", enabled.to_string());
+}
 pub fn source_refresh_sites() {
     source_load_sites(true);
+}
+
+pub fn can_browse_source_catalog(session: &Session, special: bool) -> bool {
+    session.connected() || (!special && session.guest() && public_catalog_base(&session.base))
 }
 
 fn source_load_sites(force: bool) {
@@ -2648,12 +3262,13 @@ fn source_load_sites(force: bool) {
     }
     let session_now = session().get();
     let mut state = source_browse_state().get();
+    let special = state.special;
     state.sites_generation += 1;
     let generation = state.sites_generation;
     state.sites_phase = LoadPhase::Loading;
     state.sites_error.clear();
     source_browse_state().set(state);
-    if !session_now.connected() {
+    if !can_browse_source_catalog(&session_now, special) {
         let mut state = source_browse_state().get();
         state.sites_phase = LoadPhase::Error;
         state.sites_error = "请先连接实例并登录".to_string();
@@ -2664,7 +3279,7 @@ fn source_load_sites(force: bool) {
     let token = session_now.token.clone();
     let session_generation = session_now.generation;
     spawn_global(async move {
-        let result = api::source_sites(&base, &token).await;
+        let result = api::source_sites_scoped(&base, &token, special).await;
         if source_browse_state().get().sites_generation != generation
             || session().get().generation != session_generation
         {
@@ -2673,6 +3288,9 @@ fn source_load_sites(force: bool) {
         let mut state = source_browse_state().get();
         match result {
             Ok(sites) => {
+                if session().get_untracked().connected() {
+                    remember_source_scope(special, &sites);
+                }
                 let previous = state.source.clone();
                 state.sites = sites;
                 state.sites_phase = LoadPhase::Ready;
@@ -2706,7 +3324,7 @@ fn source_load_sites(force: bool) {
 
 pub fn source_select(key: String) {
     let state = source_browse_state().get();
-    if state.source == key {
+    if state.source == key || !state.sites.iter().any(|site| site.key == key) {
         return;
     }
     let mut state = state;
@@ -2723,6 +3341,10 @@ pub fn source_select(key: String) {
     state.page_count = 0;
     state.total = 0;
     state.loading_more = false;
+    state.searching = false;
+    state.keyword.clear();
+    state.guest_search_items.clear();
+    state.guest_search_ready = false;
     state.generation += 1;
     state.list_generation += 1;
     source_browse_state().set(state);
@@ -2732,11 +3354,12 @@ pub fn source_select(key: String) {
 fn source_load_categories() {
     let session_now = session().get();
     let mut state = source_browse_state().get();
+    let special = state.special;
     let source = state.source.clone();
     if source.is_empty() {
         return;
     }
-    if !session_now.connected() {
+    if !can_browse_source_catalog(&session_now, special) {
         state.phase = LoadPhase::Error;
         state.error = "请先连接实例并登录".to_string();
         source_browse_state().set(state);
@@ -2752,12 +3375,14 @@ fn source_load_categories() {
     state.page = 0;
     state.page_count = 0;
     state.total = 0;
+    state.guest_search_items.clear();
+    state.guest_search_ready = false;
     source_browse_state().set(state);
     let base = session_now.base.clone();
     let token = session_now.token.clone();
     let session_generation = session_now.generation;
     spawn_global(async move {
-        let result = api::source_categories(&base, &token, &source).await;
+        let result = api::source_categories_scoped(&base, &token, &source, special).await;
         if source_browse_state().get().generation != generation
             || session().get().generation != session_generation
         {
@@ -2838,20 +3463,46 @@ pub fn source_set_category(category: String) {
 fn source_load_list(reset: bool) {
     let session_now = session().get();
     let mut state = source_browse_state().get();
+    let special = state.special;
     let source = state.source.clone();
     let category = state.category.clone();
     let keyword = state.keyword.clone();
     let searching = state.searching;
-    if source.is_empty() || category.is_empty() || (state.searching && keyword.is_empty()) {
+    if source.is_empty() || (!searching && category.is_empty()) || (searching && keyword.is_empty())
+    {
         return;
     }
-    if !session_now.connected() {
+    if !can_browse_source_catalog(&session_now, special) {
         state.phase = LoadPhase::Error;
         state.error = "请先连接实例并登录".to_string();
         source_browse_state().set(state);
         return;
     }
     let page = if reset { 1 } else { state.page + 1 };
+    let is_guest_search = searching
+        && session_now.token.is_empty()
+        && !special
+        && public_catalog_base(&session_now.base);
+    if is_guest_search && !reset && state.guest_search_ready {
+        let size = api::GUEST_SOURCE_SEARCH_PAGE_SIZE;
+        let start = page.saturating_sub(1).saturating_mul(size);
+        state.items.extend(
+            state
+                .guest_search_items
+                .iter()
+                .skip(start)
+                .take(size)
+                .cloned(),
+        );
+        state.page = page;
+        state.page_count = state.guest_search_items.len().div_ceil(size);
+        state.total = state.guest_search_items.len();
+        state.phase = LoadPhase::Ready;
+        state.loading_more = false;
+        state.error.clear();
+        source_browse_state().set(state);
+        return;
+    }
     state.list_generation += 1;
     let generation = state.list_generation;
     let source_generation = state.generation;
@@ -2859,6 +3510,10 @@ fn source_load_list(reset: bool) {
         state.items.clear();
         state.page = 1;
         state.phase = LoadPhase::Loading;
+        if searching {
+            state.guest_search_items.clear();
+            state.guest_search_ready = false;
+        }
     } else {
         state.loading_more = true;
     }
@@ -2870,9 +3525,15 @@ fn source_load_list(reset: bool) {
     let session_generation = session_now.generation;
     spawn_global(async move {
         let result = if searching {
-            api::source_search(&base, &token, &source, &keyword, page).await
+            api::source_search_scoped_result(&base, &token, &source, &keyword, page, special).await
         } else {
-            api::source_videos(&base, &token, &source, &category, page).await
+            api::source_videos_scoped(&base, &token, &source, &category, page, special)
+                .await
+                .map(|page| api::ScopedSourceSearch {
+                    page,
+                    notice: String::new(),
+                    all_items: None,
+                })
         };
         let now = source_browse_state().get();
         if now.list_generation != generation
@@ -2884,12 +3545,27 @@ fn source_load_list(reset: bool) {
         let mut state = source_browse_state().get();
         state.loading_more = false;
         match result {
-            Ok(page_data) => {
-                let added = source_browse::merge(&mut state.items, page_data.items.clone());
+            Ok(search_data) => {
+                let api::ScopedSourceSearch {
+                    page: page_data,
+                    notice,
+                    all_items,
+                } = search_data;
+                let added = if let Some(all_items) = all_items {
+                    state.guest_search_items = all_items;
+                    state.guest_search_ready = true;
+                    state.items = page_data.items.clone();
+                    page_data.items.len()
+                } else {
+                    source_browse::merge(&mut state.items, page_data.items.clone())
+                };
                 state.page = page_data.page.max(1);
                 state.page_count = page_data.page_count.max(state.page);
                 state.total = page_data.total;
                 state.phase = LoadPhase::Ready;
+                if !notice.is_empty() {
+                    state.notice = notice;
+                }
                 if !reset && added == 0 && state.page < state.page_count {
                     state.page_count = state.page;
                     state.notice = "这一页没有新条目，已停止加载".to_string();
@@ -2944,7 +3620,7 @@ pub fn source_run_search() {
         toast("请输入源内搜索关键词", ToastTone::Info);
         return;
     }
-    if state.source.is_empty() || state.category.is_empty() {
+    if state.source.is_empty() || !state.categories_loaded || state.category.is_empty() {
         toast("请先选择一个可用的源和分类", ToastTone::Error);
         return;
     }
@@ -2955,6 +3631,8 @@ pub fn source_run_search() {
     state.phase = LoadPhase::Loading;
     state.error.clear();
     state.notice.clear();
+    state.guest_search_items.clear();
+    state.guest_search_ready = false;
     source_browse_state().set(state);
     source_load_list(true);
 }
@@ -2972,6 +3650,8 @@ pub fn source_back_browse() {
     state.phase = LoadPhase::Loading;
     state.error.clear();
     state.notice.clear();
+    state.guest_search_items.clear();
+    state.guest_search_ready = false;
     source_browse_state().set(state);
     source_load_list(true);
 }
@@ -3341,7 +4021,23 @@ pub fn duanju_retry_recommends() {
 
 // ------------------------------- detail ---------------------------------
 
-pub fn open_detail(work: Work, source: Option<String>) {
+pub fn open_detail(mut work: Work, source: Option<String>) {
+    let known = library().get_untracked().special_sources;
+    for c in &mut work.candidates {
+        c.special |= known.contains(&c.source);
+    }
+    if work.candidates.iter().any(|c| c.special) && !special_sources_enabled() {
+        toast("请先在设置中开启本机特殊源入口", ToastTone::Info);
+        return;
+    }
+    if let Some((s, c)) = work
+        .candidates
+        .first()
+        .and_then(|c| crate::live::station_key(&c.source, &c.id))
+    {
+        go(Route::Station(s, c));
+        return;
+    }
     open_detail_mode(work, source, false);
 }
 
@@ -3454,7 +4150,7 @@ pub fn fetch_detail() {
         return;
     }
     let session_now = session().get();
-    if !session_now.connected() {
+    if !session_now.can_browse() {
         let mut current = detail_state().get();
         current.phase = LoadPhase::Error;
         current.error = "请先连接实例并登录".to_owned();
@@ -3472,15 +4168,26 @@ pub fn fetch_detail() {
         detail_state().set(current);
         return;
     }
+    let session_generation = session_now.generation;
     let fallback_for_call = fallback.clone();
     spawn_global(async move {
-        let result = api::detail(&base, &token, &source, &id, fallback_for_call.as_ref()).await;
-        if detail_state().get().generation != generation {
+        let result = if source == api::PUBLIC_WORK {
+            api::guest_work(&base, fallback_for_call.as_ref().expect("public work")).await
+        } else if session_now.guest() {
+            api::guest_detail(&base, &source, &id).await
+        } else {
+            api::detail(&base, &token, &source, &id, fallback_for_call.as_ref()).await
+        };
+        if detail_state().get().generation != generation
+            || session().get_untracked().generation != session_generation
+        {
             return;
         }
         match result {
             Ok(candidate) => {
-                remember_detail(&candidate);
+                if !session_now.guest() && source != api::PUBLIC_WORK {
+                    remember_detail(&candidate);
+                }
                 let episode_count = candidate.episode_count();
                 let mut current = detail_state().get();
                 // A search result may have fresher artwork; keep the fetched
@@ -3499,7 +4206,9 @@ pub fn fetch_detail() {
                 current.phase = LoadPhase::Ready;
                 current.error.clear();
                 detail_state().set(current);
-                remember_last_source(&work_key, &source);
+                if !session_now.guest() && source != api::PUBLIC_WORK {
+                    remember_last_source(&work_key, &source);
+                }
             }
             Err(error) => {
                 if error.is_auth() {
@@ -3531,8 +4240,251 @@ pub fn play_selected(index: usize) {
     start_playback(&candidate, index);
 }
 
+/// User-supplied streaming addresses are ephemeral. In particular they do
+/// not become a source/id in account history or favorites.
+pub fn play_address(input: &str) -> Result<(), String> {
+    let url = url::Url::parse(input.trim()).map_err(|_| "请输入完整的 HTTP(S) 媒体地址")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("仅接受没有内嵌账号密码的 HTTP(S) 地址".into());
+    }
+    let original = url.to_string();
+    let owner = session().get_untracked();
+    if owner.guest() {
+        global::<PendingGuestPlay>().set(PendingGuestPlay(Some((
+            owner.base.clone(),
+            GuestPlayback::Address(original),
+        ))));
+        open_guest_login();
+        return Ok(());
+    }
+    if !owner.connected() && !owner.demo() {
+        return Err("请先连接实例并登录".to_owned());
+    }
+    let title = url.host_str().unwrap_or("网络媒体").to_owned();
+    let media = crate::relay::url(&original).unwrap_or_else(|| original.clone());
+    let previous = player().get_untracked().load_token;
+    crate::quality::clear();
+    player().set(PlayerState {
+        queue: vec![QueueItem {
+            title,
+            url: media,
+            original_url: Some(original),
+            ..Default::default()
+        }],
+        load_token: previous.wrapping_add(1),
+        playing: true,
+        buffering: true,
+        phase: PlayPhase::Loading,
+        resume_done: true,
+        ..Default::default()
+    });
+    go(Route::Player);
+    Ok(())
+}
 pub fn start_playback(candidate: &Candidate, index: usize) {
     start_playback_mode(candidate, index, false);
+}
+
+fn episode_number(text: &str) -> Option<(Option<u32>, u32)> {
+    static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:s([0-9]+)\s*)?(?:第\s*|e(?:p(?:isode)?)?\s*)?0*([0-9]+)\s*(?:[集话話])?$",
+        )
+        .expect("valid episode label pattern")
+    });
+    let captures = LABEL.captures(text.trim())?;
+    let season = captures.get(1).map(|m| m.as_str().parse::<u32>()).transpose().ok()?;
+    Some((season, captures[2].parse::<u32>().ok()?))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupEpisode {
+    Movie,
+    Number(Option<u32>, u32),
+}
+
+fn backup_episode(candidate: &Candidate, index: usize) -> Option<BackupEpisode> {
+    let kind = candidate.kind.trim();
+    if kind.eq_ignore_ascii_case("movie") || kind.ends_with("电影") {
+        return (index == 0 && candidate.episodes.len() == 1).then_some(BackupEpisode::Movie);
+    }
+    // Never use episode_title() here: its display fallback invents a number.
+    let (season, number) = episode_number(candidate.episode_titles.get(index)?)?;
+    if number == 0 || matches!((season, candidate.public_season), (Some(a), Some(b)) if a != b) {
+        return None;
+    }
+    Some(BackupEpisode::Number(season.or(candidate.public_season), number))
+}
+
+fn same_backup_work(trace: &PlayTrace, candidate: &Candidate) -> bool {
+    let year = trace.year.trim();
+    let title = crate::model::group_key(&trace.title);
+    year.len() == 4
+        && year != "0000"
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && candidate.year.trim() == year
+        && !title.is_empty()
+        && crate::model::group_key(&candidate.title) == title
+}
+
+fn backup_index(
+    trace: &PlayTrace,
+    requested: BackupEpisode,
+    expected: &Candidate,
+    full: &Candidate,
+) -> Option<usize> {
+    if full.source != expected.source || full.id != expected.id || !same_backup_work(trace, full) {
+        return None;
+    }
+    let mut matches = (0..full.episodes.len())
+        .filter(|&index| backup_episode(full, index) == Some(requested));
+    let index = matches.next()?;
+    (matches.next().is_none() && !full.episodes[index].trim().is_empty()).then_some(index)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingEpisode {
+    First,
+    Ask,
+    Skip,
+}
+
+fn selected_position(queue: &[QueueItem], wanted: usize, missing: MissingEpisode) -> Option<usize> {
+    queue.iter().position(|entry| entry.index == wanted)
+        .or_else(|| (missing == MissingEpisode::First && !queue.is_empty()).then_some(0))
+}
+
+fn public_episode_match(requested: &Candidate, index: usize, detail: &Candidate) -> Option<usize> {
+    if matches!(requested.kind.as_str(), "movie" | "电影")
+        && index == 0
+        && detail.episodes.len() == 1
+    {
+        return Some(0);
+    }
+    let number = episode_number;
+    let (_, wanted) = number(&requested.episode_title(index))?;
+    let mut matches = detail
+        .episode_titles
+        .iter()
+        .take(detail.episodes.len())
+        .enumerate()
+        .filter(|(_, title)| {
+            number(title).is_some_and(|(season, episode)| {
+                episode == wanted
+                    && season.is_none_or(|season| requested.public_season == Some(season))
+            })
+        })
+        .map(|(position, _)| position);
+    let position = matches.next()?;
+    matches.next().is_none().then_some(position)
+}
+
+#[cfg(test)]
+#[test]
+fn public_episode_selection_uses_unique_label_and_season() {
+    let requested = Candidate {
+        public_season: Some(1),
+        episode_titles: vec!["第 1 集".into(), "第 2 集".into()],
+        ..Default::default()
+    };
+    let mut detail = Candidate {
+        episodes: vec!["media".into(); 4],
+        episode_titles: vec![
+            "S02E02".into(),
+            "Trailer 2".into(),
+            "EP01".into(),
+            "S01E02".into(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(public_episode_match(&requested, 1, &detail), Some(3));
+    detail.episode_titles[1] = "EP02".into();
+    assert_eq!(public_episode_match(&requested, 1, &detail), None);
+    detail.episode_titles.clear();
+    assert_eq!(public_episode_match(&requested, 1, &detail), None);
+}
+
+async fn resolve_requested_episode(
+    base: &str,
+    token: &str,
+    requested: &Candidate,
+    index: usize,
+) -> Result<(Candidate, Option<usize>), api::ApiError> {
+    let public = requested.source == api::PUBLIC_WORK;
+    let options = if public {
+        api::authorized_work_options(base, token, requested).await?
+    } else {
+        vec![requested.clone()]
+    };
+    let mut fallback = None;
+    for option in options.iter().take(8) {
+        match api::detail(base, token, &option.source, &option.id, None).await {
+            Ok(detail) if detail.source == option.source && detail.id == option.id => {
+                if public {
+                    if let Some(position) = public_episode_match(requested, index, &detail) {
+                        return Ok((detail, Some(position)));
+                    }
+                    if fallback.is_none() && !detail.episodes.is_empty() {
+                        fallback = Some((detail, None));
+                    }
+                } else if index < detail.episodes.len()
+                    && requested.episode_titles.get(index).is_none_or(|title| {
+                        title.trim().is_empty()
+                            || title.trim() == detail.episode_title(index).trim()
+                    })
+                {
+                    return Ok((detail, Some(index)));
+                }
+            }
+            Err(error) if error.is_auth() => return Err(error),
+            _ => {}
+        }
+    }
+    fallback.ok_or_else(|| api::ApiError::BadResponse("原选集暂不可播放".into()))
+}
+
+fn play_resolved_selection(detail: Candidate, index: Option<usize>, portrait: bool) {
+    let owner = session().get_untracked();
+    if !crate::visual_preview::visible_source(&owner.base, &detail.source) {
+        toast("这个片源未在当前目录开放", ToastTone::Error);
+        return;
+    }
+    if let Some(index) = index {
+        start_resolved_playback(&detail, index, portrait, MissingEpisode::Ask);
+    } else {
+        open_authorized_episodes(detail, portrait);
+    }
+}
+
+fn open_authorized_episodes(detail: Candidate, portrait: bool) {
+    if let Some(work) = Work::from_candidates(vec![detail]) {
+        open_detail_mode(work, None, portrait);
+        toast("请在授权片源详情中选择集数", ToastTone::Info);
+    }
+}
+
+pub fn play_home_recommendation(candidate: &Candidate) {
+    let owner = session().get_untracked();
+    if !owner.connected() || !candidate.episodes.is_empty() {
+        start_playback(candidate, 0);
+        return;
+    }
+    let pinned = candidate.clone();
+    spawn_global(async move {
+        let result = resolve_requested_episode(&owner.base, &owner.token, &pinned, 0).await;
+        if session().get_untracked().generation != owner.generation {
+            return;
+        }
+        match result {
+            Ok((detail, position)) => play_resolved_selection(detail, position, false),
+            Err(error) if error.is_auth() => session_expired(),
+            _ => toast("该推荐片源暂不可播放", ToastTone::Error),
+        }
+    });
 }
 
 /// Short-drama entry: the same queue and progress, rendered as a 9:16
@@ -3543,6 +4495,48 @@ pub fn start_playback_portrait(candidate: &Candidate, index: usize) {
 }
 
 fn start_playback_mode(candidate: &Candidate, index: usize, portrait: bool) {
+    start_checked_mode(candidate, index, portrait, MissingEpisode::First);
+}
+
+fn start_checked_mode(candidate: &Candidate, index: usize, portrait: bool, missing: MissingEpisode) {
+    let owner = session().get_untracked();
+    if !crate::visual_preview::visible_source(&owner.base, &candidate.source) {
+        toast("这个片源未在当前目录开放".to_owned(), ToastTone::Error);
+        return;
+    }
+    if owner.guest() {
+        global::<PendingGuestPlay>().set(PendingGuestPlay(Some((
+            owner.base.clone(),
+            GuestPlayback::Catalog(Box::new(candidate.clone()), index, portrait),
+        ))));
+        open_guest_login();
+        return;
+    }
+    if !owner.demo() && !owner.connected() {
+        go(Route::Connect);
+        return;
+    }
+    if candidate.source == api::PUBLIC_WORK {
+        let candidate = candidate.clone();
+        spawn_global(async move {
+            let result =
+                resolve_requested_episode(&owner.base, &owner.token, &candidate, index).await;
+            if session().get_untracked().generation != owner.generation {
+                return;
+            }
+            match result {
+                Ok((detail, position)) => play_resolved_selection(detail, position, portrait),
+                Err(error) if error.is_auth() => session_expired(),
+                Err(error) => toast(error.message(), ToastTone::Error),
+            }
+        });
+        return;
+    }
+    start_resolved_playback(candidate, index, portrait, missing);
+}
+
+fn start_resolved_playback(candidate: &Candidate, index: usize, portrait: bool, missing: MissingEpisode) {
+    let portrait = portrait && !settings().get_untracked().disable_portrait;
     if candidate.episodes.is_empty() {
         toast("这个片源没有可用剧集".to_owned(), ToastTone::Error);
         return;
@@ -3550,16 +4544,65 @@ fn start_playback_mode(candidate: &Candidate, index: usize, portrait: bool) {
     let base = session().get().base;
     let demo = session().get().demo();
     let mut queue = Vec::new();
-    for (i, _) in candidate.episodes.iter().enumerate() {
+    let owner = session().get_untracked();
+    let saved = global::<CompletedDownloads>().get_untracked();
+    for (i, original) in candidate.episodes.iter().enumerate() {
         let Some(raw) = api::media_url(&base, candidate, i) else {
             continue;
         };
-        let url = if !demo && !candidate.proxy_mode {
-            crate::relay::url(&raw).unwrap_or(raw)
+        let cached = if owner.server_downloads
+            && owner.connected()
+            && saved.generation == owner.generation
+            && saved.profile == owner.profile
+            && saved
+                .keys
+                .contains(&(candidate.source.clone(), candidate.id.clone(), i))
+        {
+            crate::server_download::playlist(&base, &candidate.source, &candidate.id, i)
         } else {
-            raw
+            None
+        };
+        let network =
+            if let Some(headers) = candidate.episode_headers.get(i).filter(|h| !h.is_empty()) {
+                // Apply headers at their actual media origin; a server-side proxy
+                // cannot safely receive headers intended for a different server.
+                let direct = crate::model::resolve_url(&base, original);
+                let Some(url) = crate::relay::script_url(&direct, headers) else {
+                    continue;
+                };
+                url
+            } else if !demo {
+                crate::relay::url(&raw).unwrap_or(raw)
+            } else {
+                raw
+            };
+        let local = crate::offline::playback(
+            &owner.profile,
+            &crate::offline::Episode {
+                source: candidate.source.clone(),
+                id: candidate.id.clone(),
+                index: i,
+                ..Default::default()
+            },
+        );
+        let (url, network_fallback) = if let Some(local) = local {
+            let fallback = (!network.contains("/offline/")).then_some(network);
+            (local, fallback)
+        } else {
+            match cached {
+                Some(raw) => (crate::relay::url(&raw).unwrap_or(raw), Some(network)),
+                None => (network, None),
+            }
         };
         queue.push(QueueItem {
+            backup: backup_episode(candidate, i),
+            network_fallback,
+            original_url: Some(crate::model::resolve_url(&base, original)),
+            subtitles: candidate
+                .subtitle_tracks
+                .get(i)
+                .cloned()
+                .unwrap_or_default(),
             index: i,
             title: candidate.episode_title(i),
             url,
@@ -3569,10 +4612,12 @@ fn start_playback_mode(candidate: &Candidate, index: usize, portrait: bool) {
         toast("这个片源没有可播放的地址".to_owned(), ToastTone::Error);
         return;
     }
-    let queue_index = queue
-        .iter()
-        .position(|item| item.index == index)
-        .unwrap_or(0);
+    let Some(queue_index) = selected_position(&queue, index, missing) else {
+        if missing == MissingEpisode::Ask {
+            open_authorized_episodes(candidate.clone(), portrait);
+        }
+        return;
+    };
     let selected = queue[queue_index].index;
     let resume = library()
         .get()
@@ -3595,20 +4640,36 @@ fn start_playback_mode(candidate: &Candidate, index: usize, portrait: bool) {
         .first()
         .map(|item| item.url.clone())
         .unwrap_or_default();
+    crate::quality::clear();
     remember_last_source(&trace.work_key, &candidate.source);
     let mut state = player().get();
+    state.work_skips = library()
+        .get_untracked()
+        .work_skips
+        .get(&trace.work_key)
+        .copied()
+        .unwrap_or_default();
     state.trace = Some(trace);
-    state.work = detail_state().get().work.clone().or_else(|| {
-        Some(Work {
-            title: candidate.title.clone(),
-            year: candidate.year.clone(),
-            poster: candidate.poster.clone(),
-            desc: String::new(),
-            genres: Vec::new(),
-            candidates: vec![candidate.clone()],
-            weight: 0,
+    state.work = detail_state()
+        .get()
+        .work
+        .clone()
+        .filter(|work| {
+            work.candidates
+                .iter()
+                .any(|c| c.source == candidate.source && c.id == candidate.id)
         })
-    });
+        .or_else(|| {
+            Some(Work {
+                title: candidate.title.clone(),
+                year: candidate.year.clone(),
+                poster: candidate.poster.clone(),
+                desc: String::new(),
+                genres: Vec::new(),
+                candidates: vec![candidate.clone()],
+                weight: 0,
+            })
+        });
     state.queue = queue;
     state.index = queue_index;
     state.load_token += 1;
@@ -3651,9 +4712,16 @@ pub fn play_index(index: usize, resume: bool) {
     if index >= state.queue.len() {
         return;
     }
+    crate::quality::clear();
     let episode_index = state.queue[index].index;
     state.index = index;
     state.load_token += 1;
+    state.warmed = settings()
+        .get_untracked()
+        .precache_next
+        .then(|| crate::relay::claim(&state.queue[index].url))
+        .flatten()
+        .map(|url| (state.load_token, url));
     state.playing = true;
     state.position = 0.0;
     state.duration = 0.0;
@@ -3691,68 +4759,236 @@ fn trace_key(state: &PlayerState) -> String {
         .unwrap_or_default()
 }
 
-pub fn switch_player_source(source: String) {
-    let state = player().get();
-    let Some(work) = state.work.clone() else {
-        toast("当前播放没有可用的片源列表".to_owned(), ToastTone::Error);
-        return;
-    };
-    let Some(candidate) = work.candidates.iter().find(|c| c.source == source).cloned() else {
-        return;
-    };
-    let current_index = state.current().map(|item| item.index).unwrap_or(0);
-    let index = current_index.min(candidate.episode_count().saturating_sub(1));
-    let portrait = state.portrait;
-    if candidate.episodes.is_empty() {
-        if session().get().demo() {
-            toast("这个演示片源没有剧集".to_owned(), ToastTone::Error);
-            return;
-        }
-        let session_now = session().get();
-        if !session_now.connected() {
-            toast("请先重新登录后才能换源".to_owned(), ToastTone::Error);
-            return;
-        }
-        let base = session_now.base.clone();
-        let token = session_now.token.clone();
-        let generation = session_now.generation;
-        let mut player_state = player().get();
-        player_state.phase = PlayPhase::Loading;
-        player_state.error.clear();
-        player_state.buffering = true;
-        player().set(player_state);
-        spawn_global(async move {
-            match api::detail(
-                &base,
-                &token,
-                &candidate.source,
-                &candidate.id,
-                Some(&candidate),
-            )
-            .await
-            {
-                Ok(fetched) => {
-                    if session().get().generation != generation {
-                        return;
-                    }
-                    let index = index.min(fetched.episode_count().saturating_sub(1));
-                    start_playback_mode(&fetched, index, portrait);
-                    toast("已切换到新的片源".to_owned(), ToastTone::Success);
-                }
-                Err(error) => {
-                    if error.is_auth() {
-                        session_expired();
-                    }
-                    observe_error(error.message());
-                }
-            }
-        });
-        return;
-    }
-    start_playback_mode(&candidate, index, portrait);
-    toast("已切换到新的片源".to_owned(), ToastTone::Success);
+#[derive(Clone, Default, PartialEq)]
+struct SourceSelection(u64);
+
+fn next_source_selection() -> u64 {
+    let request = global::<SourceSelection>();
+    let next = request.get_untracked().0.wrapping_add(1);
+    request.set(SourceSelection(next));
+    next
 }
 
+fn source_request_current(request: u64, load: u64, session_generation: u64) -> bool {
+    route() == Route::Player
+        && global::<SourceSelection>().get_untracked().0 == request
+        && player().get_untracked().load_token == load
+        && session().get_untracked().generation == session_generation
+}
+
+/// Preserve the live viewing state only for the matching series and episode.
+/// Only manual switching may select the final available episode of a shorter source.
+fn replace_player_source(
+    candidate: &Candidate,
+    requested: usize,
+    portrait: bool,
+    missing: MissingEpisode,
+) -> bool {
+    let old = player().get_untracked();
+    if candidate.episodes.iter().all(|s| s.trim().is_empty()) {
+        return false;
+    }
+    let index = if missing == MissingEpisode::First {
+        requested.min(candidate.episodes.len() - 1)
+    } else {
+        requested
+    };
+    start_checked_mode(candidate, index, portrait, missing);
+    let mut new = player().get_untracked();
+    if new.load_token == old.load_token {
+        return false;
+    }
+    let matched = new.current().is_some_and(|q| q.index == requested);
+    if missing == MissingEpisode::Skip
+        && (!matched || new.url().trim().is_empty()
+            || new.trace.as_ref().is_none_or(|t| t.source != candidate.source || t.id != candidate.id))
+    {
+        return false;
+    }
+    new.position = if matched {
+        if old.duration > 0.0 {
+            old.position
+        } else {
+            old.position.max(old.resume_at)
+        }
+    } else {
+        0.0
+    };
+    new.pending_media_seek = Some((new.load_token, new.position));
+    new.resume_at = 0.0;
+    new.resume_done = true;
+    new.playing = old.playing;
+    new.fullscreen = old.fullscreen;
+    new.muted = old.muted;
+    new.work = old.work;
+    if !matched {
+        new.notice = format!(
+            "新片源没有第 {} 集，已打开第 {} 集",
+            requested + 1,
+            new.current().map_or(1, |q| q.index + 1)
+        );
+    }
+    player().set(new);
+    true
+}
+
+pub fn switch_player_source(source: String) {
+    let p = player().get_untracked();
+    let Some(candidate) = p
+        .work
+        .as_ref()
+        .and_then(|w| w.candidates.iter().find(|c| c.source == source))
+        .cloned()
+    else {
+        return;
+    };
+    let request = next_source_selection();
+    let index = p.current().map_or(0, |q| q.index);
+    let load = p.load_token;
+    let portrait = p.portrait;
+    let finish = move |candidate: &Candidate| {
+        if replace_player_source(candidate, index, portrait, MissingEpisode::First) {
+            let p = player().get_untracked();
+            toast(
+                if p.notice.is_empty() {
+                    format!("已切换到{}", candidate.source_name)
+                } else {
+                    p.notice
+                },
+                ToastTone::Info,
+            );
+        } else {
+            toast("片源未返回可播放的剧集", ToastTone::Error);
+        }
+    };
+    if !candidate.episodes.is_empty() {
+        finish(&candidate);
+        return;
+    }
+    let owner = session().get_untracked();
+    if !owner.connected() {
+        toast("此片源没有可用剧集", ToastTone::Error);
+        return;
+    }
+    player().update(|p| p.notice = format!("正在读取{}…", candidate.source_name));
+    spawn_global(async move {
+        let reply = api::detail(
+            &owner.base,
+            &owner.token,
+            &candidate.source,
+            &candidate.id,
+            Some(&candidate),
+        )
+        .await;
+        if !source_request_current(request, load, owner.generation) {
+            return;
+        }
+        match reply {
+            Ok(full) => finish(&full),
+            Err(e) => {
+                let message = e.message();
+                player().update(|p| p.notice = message.clone());
+                if e.is_auth() {
+                    session_expired();
+                } else {
+                    toast(message, ToastTone::Error);
+                }
+            }
+        }
+    });
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct CompletedDownloads {
+    generation: u64,
+    profile: String,
+    keys: std::collections::BTreeSet<(String, String, usize)>,
+}
+pub fn remember_downloads(tasks: &[crate::server_download::Task]) {
+    global::<CompletedDownloads>().set(CompletedDownloads {
+        profile: session().get_untracked().profile,
+        generation: session().get_untracked().generation,
+        keys: tasks
+            .iter()
+            .filter(|t| t.status == "completed")
+            .map(|t| (t.source.clone(), t.video_id.clone(), t.episode_index))
+            .collect(),
+    });
+}
+pub fn play_download(row: &crate::server_download::Task) {
+    let owner = session().get_untracked();
+    if !owner.connected()
+        || !owner.server_downloads
+        || row.status != "completed"
+        || row.episode_index > 10000
+    {
+        return;
+    }
+    let Some(raw) = crate::server_download::playlist(
+        &owner.base,
+        &row.source,
+        &row.video_id,
+        row.episode_index,
+    ) else {
+        return;
+    };
+    let mut episodes = vec![String::new(); row.episode_index + 1];
+    episodes[row.episode_index] = raw;
+    let c = Candidate {
+        title: row.title.clone(),
+        id: row.video_id.clone(),
+        source: row.source.clone(),
+        source_name: row.source.clone(),
+        episodes,
+        ..Default::default()
+    };
+    let mut detail = detail_state().get_untracked();
+    detail.generation += 1;
+    detail.work = Work::from_candidates(vec![c.clone()]);
+    detail.detail = Some(c.clone());
+    detail_state().set(detail);
+    start_playback(&c, row.episode_index);
+}
+pub fn save_current_to_server() {
+    let owner = session().get_untracked();
+    if !owner.connected() || !owner.server_downloads {
+        return;
+    }
+    let p = player().get_untracked();
+    let Some(item) = p.current() else {
+        return;
+    };
+    let Some(trace) = p.trace.as_ref() else {
+        return;
+    };
+    let source = trace.source.clone();
+    let id = trace.id.clone();
+    let title = trace.title.clone();
+    let index = item.index;
+    let Some(raw) = item.original_url.clone() else {
+        toast("此集没有可交给实例的媒体地址", ToastTone::Info);
+        return;
+    };
+    spawn_global(async move {
+        let result = crate::server_download::create(
+            &owner.base,
+            &owner.token,
+            &source,
+            &id,
+            index,
+            &title,
+            &raw,
+        )
+        .await;
+        if session().get_untracked().generation != owner.generation {
+            return;
+        }
+        match result {
+            Ok(()) => toast("已添加至实例下载", ToastTone::Success),
+            Err(e) => toast(e.message(), ToastTone::Error),
+        }
+    });
+}
 pub fn trace_candidate() -> Option<Candidate> {
     let state = player().get();
     let trace = state.trace?;
@@ -3772,23 +5008,27 @@ pub fn trace_candidate() -> Option<Candidate> {
 
 pub fn next_episode(auto: bool) {
     let state = player().get();
-    if !state.can_next() {
+    let Some(index) = state.adjacent(true) else {
         if auto {
             toast("已经是最后一集".to_owned(), ToastTone::Info);
         }
         return;
-    }
-    play_index(state.index + 1, true);
+    };
+    play_index(index, true);
 }
 
 pub fn prev_episode() {
     let state = player().get();
-    if state.can_prev() {
-        play_index(state.index - 1, true);
+    if let Some(index) = state.adjacent(false) {
+        play_index(index, true);
     }
 }
 
 pub fn leave_player() {
+    crate::ui::pages::cast_controls::reset();
+    crate::ui::pages::room_page::player_left();
+    next_source_selection();
+    crate::quality::clear();
     let state = player().get();
     if state.trace.is_some() {
         save_progress(true);
@@ -3876,6 +5116,21 @@ pub fn observe_error(message: impl Into<String>) {
     if player().get().url().trim().is_empty() {
         return;
     }
+    let mut current = player().get_untracked();
+    if let Some(item) = current.queue.get_mut(current.index)
+        && let Some(network) = item.network_fallback.take()
+    {
+        item.url = network;
+        current.load_token += 1;
+        current.resume_at = current.position.max(current.resume_at);
+        current.resume_done = false;
+        current.resume_attempts = 0;
+        current.phase = PlayPhase::Loading;
+        current.buffering = true;
+        current.notice = "当前线路不可用，正在恢复同一集的备用地址".into();
+        player().set(current);
+        return;
+    }
     if switch_to_backup_source(&message) {
         return;
     }
@@ -3918,7 +5173,12 @@ fn switch_to_backup_source(message: &str) -> bool {
     let Some(trace) = state.trace.clone() else {
         return false;
     };
-    let episode = state.current().map(|item| item.index).unwrap_or(0);
+    let Some(active) = state.current() else { return false };
+    let Some(wanted) = active.backup else { return false };
+    if state.queue.iter().filter(|item| item.backup == Some(wanted)).count() != 1 {
+        return false;
+    }
+    let episode = active.index;
     let portrait = state.portrait;
     let mut tried = state.fallback_tried.clone();
     if !tried.iter().any(|source| source == &trace.source) {
@@ -3936,7 +5196,6 @@ fn switch_to_backup_source(message: &str) -> bool {
     loading.fallback_tried = tried.clone();
     loading.fallback_error = first_error.clone();
     loading.phase = PlayPhase::Loading;
-    loading.playing = true;
     loading.buffering = true;
     loading.error.clear();
     loading.notice = format!("主源播放失败，正在尝试备用源：{}", next.source_name);
@@ -3951,61 +5210,40 @@ fn switch_to_backup_source(message: &str) -> bool {
         }),
     );
 
-    if next.episodes.iter().any(|url| !url.trim().is_empty()) {
-        start_playback_mode(&next, episode, portrait);
-        let mut switched = player().get();
-        if switched
-            .trace
-            .as_ref()
-            .is_some_and(|trace| trace.source == next.source)
-            && !switched.url().trim().is_empty()
-        {
-            switched.fallback_tried = tried;
-            switched.fallback_error = first_error.clone();
-            switched.notice = format!("已切换到备用源：{}", next.source_name);
-            player().set(switched);
-            toast(
-                format!("播放失败，已切换到备用源：{}", next.source_name),
-                ToastTone::Info,
-            );
-            return true;
-        }
-        // The candidate had an episode list but no usable URL; try the next.
-        tried.push(next.source.clone());
-        let mut retry = player().get();
-        retry.fallback_tried = tried;
-        retry.fallback_error = first_error;
-        player().set(retry);
-        return switch_to_backup_source(&message);
-    }
-
+    // Embedded and asynchronously fetched lists must obey the same checks.
     let session_now = session().get();
     let base = session_now.base.clone();
     let token = session_now.token.clone();
     let session_generation = session_now.generation;
+    let request = next_source_selection();
     let load_token = player().get().load_token;
-    let work_key = trace.work_key.clone();
     spawn_global(async move {
         let mut tried = tried;
-        let mut current_source = trace.source.clone();
         loop {
-            if session().get().generation != session_generation
-                || player().get().load_token != load_token
+            if !source_request_current(request, load_token, session_generation)
                 || player()
                     .get()
                     .trace
                     .as_ref()
                     .map(|trace| trace.source.as_str())
-                    != Some(current_source.as_str())
+                    != Some(trace.source.as_str())
             {
                 return;
             }
             let Some(candidate) =
-                crate::model::next_backup_candidate(&work, &current_source, &tried)
+                crate::model::next_backup_candidate(&work, &trace.source, &tried)
             else {
                 break;
             };
             tried.push(candidate.source.clone());
+            if candidate.source.trim().is_empty()
+                || candidate.id.trim().is_empty()
+                || candidate.source == api::PUBLIC_WORK
+                || !same_backup_work(&trace, &candidate)
+                || !crate::visual_preview::visible_source(&base, &candidate.source)
+            {
+                continue;
+            }
             let fetched = if candidate.episodes.is_empty() {
                 api::detail(
                     &base,
@@ -4018,20 +5256,22 @@ fn switch_to_backup_source(message: &str) -> bool {
             } else {
                 Ok(candidate.clone())
             };
-            if session().get().generation != session_generation
-                || player().get().load_token != load_token
-            {
+            if !source_request_current(request, load_token, session_generation) {
                 return;
             }
             match fetched {
-                Ok(full) if full.episodes.iter().any(|url| !url.trim().is_empty()) => {
-                    start_playback_mode(&full, episode, portrait);
+                Ok(full) => {
+                    let Some(target) = backup_index(&trace, wanted, &candidate, &full) else {
+                        continue;
+                    };
+                    if !replace_player_source(&full, target, portrait, MissingEpisode::Skip) {
+                        continue;
+                    }
                     let mut state = player().get();
                     state.fallback_tried = tried;
                     state.fallback_error = first_error.clone();
                     state.notice = format!("已切换到备用源：{}", full.source_name);
                     player().set(state);
-                    remember_last_source(&work_key, &full.source);
                     toast(
                         format!("播放失败，已切换到备用源：{}", full.source_name),
                         ToastTone::Info,
@@ -4042,10 +5282,7 @@ fn switch_to_backup_source(message: &str) -> bool {
                     session_expired();
                     return;
                 }
-                _ => {
-                    current_source = trace.source.clone();
-                    continue;
-                }
+                Err(_) => continue,
             }
         }
         // Every candidate failed: restore the first error and let the user
@@ -4056,6 +5293,7 @@ fn switch_to_backup_source(message: &str) -> bool {
         state.playing = false;
         state.phase = PlayPhase::Failed;
         state.error = first_error;
+        state.notice.clear();
         state.buffering = false;
         player().set(state);
         save_progress(true);
@@ -4121,22 +5359,86 @@ pub fn cancel_auto_next() {
     player().set(state);
 }
 
+#[derive(Default, Clone, PartialEq)]
+pub struct RemoteSeek {
+    pub request: u64,
+    pub load: u64,
+    pub target: f64,
+}
 pub fn seek_by(delta: f64) {
-    let mut state = player().get();
-    if state.duration <= 0.0 {
+    let current = player().get_untracked();
+    if current.duration <= 0.0 || !delta.is_finite() {
         return;
     }
-    state.position = (state.position + delta).clamp(0.0, state.duration);
-    player().set(state);
+    let target = (current.position + delta).clamp(0.0, current.duration);
+    let load = current.load_token;
+    set_position_after_seek(target);
+    global::<RemoteSeek>().update(|s| {
+        s.load = load;
+        s.target = target;
+        s.request = s.request.wrapping_add(1);
+    });
 }
 
 pub fn set_position_after_seek(position: f64) {
     let mut state = player().get();
     state.position = position.clamp(0.0, state.duration.max(position));
+    // A user or remote seek supersedes an unacknowledged source-restore seek.
+    state.pending_media_seek = Some((state.load_token, state.position));
+    state.resume_done = true;
+    state.resume_attempts = 0;
     state.phase = PlayPhase::Ready;
     player().set(state);
 }
 
+pub fn set_media_route(url: String) {
+    let mut p = player().get_untracked();
+    let Some(item) = p.queue.get_mut(p.index) else {
+        return;
+    };
+    if item.url == url {
+        return;
+    }
+    let prior = std::mem::replace(&mut item.url, url);
+    item.network_fallback = Some(prior);
+    p.load_token += 1;
+    p.pending_media_seek = Some((p.load_token, p.position));
+    p.quality = None;
+    p.resume_done = true;
+    p.resume_at = 0.0;
+    p.resume_attempts = 0;
+    p.error.clear();
+    p.phase = PlayPhase::Loading;
+    p.buffering = true;
+    crate::quality::clear();
+    player().set(p);
+}
+pub fn switch_quality(selected: Option<&crate::quality::Variant>) {
+    let mut p = player().get_untracked();
+    if p.current().is_none() {
+        return;
+    }
+    let (label, url) = match selected {
+        Some(v) => match crate::quality::activate(v) {
+            Ok(url) => (v.label.clone(), url),
+            Err(e) => {
+                toast(e, ToastTone::Error);
+                return;
+            }
+        },
+        None => ("自动".into(), String::new()),
+    };
+    p.load_token += 1;
+    p.quality = Some((p.load_token, label, url));
+    p.pending_media_seek = Some((p.load_token, p.position));
+    p.resume_attempts = 0;
+    p.resume_done = true;
+    p.resume_at = 0.0;
+    p.phase = PlayPhase::Loading;
+    p.buffering = true;
+    p.error.clear();
+    player().set(p);
+}
 pub fn retry() {
     let mut state = player().get();
     state.load_token += 1;
@@ -4232,6 +5534,13 @@ fn push_progress(entry: ProgressEntry, generation: u64) {
         if session().get().generation != generation {
             return;
         }
+        if library()
+            .get_untracked()
+            .progress_for(&entry.key)
+            .is_none_or(|v| v.updated_at != entry.updated_at)
+        {
+            return;
+        }
         match result {
             Ok(()) => {
                 let mut lib = library().get();
@@ -4261,9 +5570,15 @@ fn pull_instance_library(base: String, token: String, generation: u64) {
     if !api::sync_supported() {
         return;
     }
+    let before = library().get_untracked();
     spawn_global(async move {
-        let favorites = api::favorites(&base, &token).await;
-        let records = api::playrecords(&base, &token).await;
+        if let Ok(sites) = api::source_sites_scoped(&base, &token, true).await
+            && session().get_untracked().generation == generation
+        {
+            remember_source_scope(true, &sites);
+        }
+        let favorites = api::favorite_snapshot(&base, &token).await;
+        let records = api::record_snapshot(&base, &token).await;
         if session().get().generation != generation {
             return;
         }
@@ -4274,28 +5589,28 @@ fn pull_instance_library(base: String, token: String, generation: u64) {
             return;
         }
         let mut lib = library().get();
-        let mut changed = false;
+        let changed = favorites.is_ok() || records.is_ok();
         if let Ok(entries) = favorites {
-            for entry in entries {
-                if !lib.is_favorite(&entry.key) {
-                    lib.favorites.push(entry);
-                } else {
-                    lib.set_synced(&entry.key, Some(true));
-                }
-                changed = true;
-            }
-            lib.favorites.sort_by_key(|f| std::cmp::Reverse(f.saved_at));
+            crate::model::merge_library_snapshot(
+                &mut lib.favorites,
+                &before.favorites,
+                entries,
+                |e| &e.key,
+                |e| e.saved_at,
+                |e| e.synced == Some(true),
+            );
+            lib.prune_favorite_groups();
         }
         if let Ok(entries) = records {
-            for entry in entries {
-                let newer_local = lib
-                    .progress_for(&entry.key)
-                    .is_some_and(|local| local.updated_at > entry.updated_at);
-                if !newer_local {
-                    lib.upsert_progress(entry);
-                    changed = true;
-                }
-            }
+            crate::model::merge_library_snapshot(
+                &mut lib.progress,
+                &before.progress,
+                entries,
+                |e| &e.key,
+                |e| e.updated_at,
+                |e| e.synced == Some(true),
+            );
+            lib.progress.truncate(300);
         }
         if changed {
             library().set(lib);
@@ -4303,6 +5618,98 @@ fn pull_instance_library(base: String, token: String, generation: u64) {
             logbook::event("library_pulled", serde_json::json!({"records": true}));
         }
     });
+}
+
+pub fn delete_library_selection(
+    list: crate::model::LibraryList,
+    mut selection: crate::model::LibrarySelection,
+) {
+    let current = list.snapshot(&library().get());
+    selection.retain(|key, stamp| current.get(key) == Some(stamp));
+    if selection.is_empty() {
+        return;
+    }
+    let owner = session().get();
+    spawn_global(async move {
+        let requested = selection.len();
+        if owner.connected() && api::sync_supported() {
+            let result =
+                api::delete_library_selection(&owner.base, &owner.token, list, &selection).await;
+            if session().get().generation != owner.generation {
+                return;
+            }
+            match result {
+                Ok(retained) if !retained.is_empty() => {
+                    for key in retained {
+                        selection.remove(&key);
+                    }
+                    pull_instance_library(
+                        owner.base.clone(),
+                        owner.token.clone(),
+                        owner.generation,
+                    );
+                    toast("部分记录已变动，已保留并刷新", ToastTone::Info);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if error.is_auth() {
+                        session_expired();
+                    } else {
+                        toast(
+                            format!("删除未获确认，可重试：{}", error.message()),
+                            ToastTone::Error,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        if session().get().generation != owner.generation {
+            return;
+        }
+        let mut lib = library().get();
+        list.remove_selected(&mut lib, &selection);
+        library().set(lib);
+        save_library_now();
+        if selection.len() == requested {
+            toast("已处理所选记录", ToastTone::Success);
+        }
+    });
+}
+
+pub fn mark_work_skip(intro: Option<bool>) {
+    let mut p = player().get();
+    let Some(trace) = p.trace.as_ref() else {
+        return;
+    };
+    let key = trace.work_key.clone();
+    let mut lib = library().get();
+    if let Some(intro) = intro {
+        if p.phase != PlayPhase::Ready
+            || !p.position.is_finite()
+            || !p.duration.is_finite()
+            || p.position <= 0.0
+            || p.position >= p.duration
+        {
+            toast("请在视频播放时间范围内设置", ToastTone::Info);
+            return;
+        }
+        let entry = lib.work_skips.entry(key).or_default();
+        if intro {
+            entry.intro = Some(p.position);
+            p.intro_skipped = true;
+        } else {
+            entry.outro = Some(p.duration - p.position);
+        }
+        p.work_skips = *entry;
+    } else {
+        lib.work_skips.remove(&key);
+        p.work_skips = Default::default();
+    }
+    library().set(lib);
+    player().set(p);
+    save_library_now();
+    toast("本片跳过设置已保存", ToastTone::Success);
 }
 
 pub fn clear_history() {
@@ -4327,7 +5734,31 @@ pub fn clear_all_local() {
 
 /// Starts playback from a saved progress entry; the detail is fetched again
 /// because signed media URLs expire.
+pub fn visit_station(source: &crate::live::Source, channel: &crate::live::Channel) {
+    let f = crate::live::favorite(source, channel);
+    let e = ProgressEntry {
+        key: f.key.clone(),
+        work_key: f.key,
+        source: f.source,
+        id: f.id,
+        title: f.title,
+        source_name: f.source_name,
+        poster: f.poster,
+        episode_title: "直播".into(),
+        total_episodes: 1,
+        updated_at: f.saved_at,
+        wire: f.wire,
+        ..Default::default()
+    };
+    library().update(|lib| lib.upsert_progress(e.clone()));
+    save_library_now();
+    push_progress(e, session().get_untracked().generation);
+}
 pub fn resume_progress(entry: &ProgressEntry) {
+    if let Some((s, c)) = crate::live::station_key(&entry.source, &entry.id) {
+        go(Route::Station(s, c));
+        return;
+    }
     let entry = entry.clone();
     let started_at = nsh_core::time::unix_ms() as u64;
     logbook::event(
@@ -4362,7 +5793,16 @@ pub fn resume_progress(entry: &ProgressEntry) {
         );
         return;
     }
+    let special = library()
+        .get_untracked()
+        .special_sources
+        .contains(&entry.source);
+    if special && !special_sources_enabled() {
+        toast("请先在设置中开启本机特殊源入口", ToastTone::Info);
+        return;
+    }
     let candidate = Candidate {
+        special,
         source: entry.source.clone(),
         id: entry.id.clone(),
         source_name: entry.source_name.clone(),
@@ -4487,7 +5927,23 @@ static DETAIL_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, u64, Cand
     std::sync::OnceLock::new();
 
 fn detail_cache_key(source: &str, id: &str) -> String {
-    format!("{source}+{id}")
+    format!("{}:{source}+{id}", session().get_untracked().generation)
+}
+
+pub fn detail_cache_usage() -> (usize, usize) {
+    let Some(mut entries) = DETAIL_CACHE.get().and_then(|c| c.lock().ok()) else {
+        return (0, 0);
+    };
+    let now = nsh_core::time::unix_ms() as u64;
+    entries.retain(|(_, at, _)| now.saturating_sub(*at) < 300_000);
+    let bytes = entries.iter().map(|(_, _, c)| c.text_bytes()).sum();
+    (entries.len(), bytes)
+}
+
+pub fn clear_detail_cache() {
+    if let Some(mut entries) = DETAIL_CACHE.get().and_then(|c| c.lock().ok()) {
+        entries.clear();
+    }
 }
 
 fn cached_detail(source: &str, id: &str) -> Option<Candidate> {
@@ -4549,8 +6005,37 @@ pub fn storage_usage() -> (usize, usize) {
 pub fn profile_count() -> usize {
     Storage::get_all_keys()
         .iter()
-        .filter(|key| key.starts_with("moontv.library.v1."))
+        .filter(|key| key.starts_with("moontv.nsh.library.v1."))
         .count()
+}
+
+pub fn play_local(e: &crate::offline::Episode) {
+    let profile = session().get_untracked().profile;
+    let Some(url) = crate::offline::playback(&profile, e) else {
+        toast("离线文件缺失或长度不符，请恢复下载", ToastTone::Error);
+        return;
+    };
+    if e.index >= 10000 {
+        return;
+    }
+    let mut c = Candidate {
+        source: e.source.clone(),
+        id: e.id.clone(),
+        source_name: e.source_name.clone(),
+        title: e.title.clone(),
+        year: e.year.clone(),
+        episodes: vec![String::new(); e.index + 1],
+        episode_titles: vec![String::new(); e.index + 1],
+        ..Default::default()
+    };
+    c.episodes[e.index] = url;
+    c.episode_titles[e.index] = e.episode.clone();
+    detail_state().update(|d| {
+        d.generation += 1;
+        d.work = Work::from_candidates(vec![c.clone()]);
+        d.detail = Some(c.clone());
+    });
+    start_playback(&c, e.index);
 }
 
 #[cfg(test)]

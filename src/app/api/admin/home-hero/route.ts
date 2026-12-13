@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+
+import { getConfig } from '@/lib/config';
 import {
   authorized,
   cleanItem,
@@ -6,8 +8,8 @@ import {
   readHero,
   saveHero,
 } from '@/lib/home-hero';
-import { getConfig } from '@/lib/config';
 import { readHeroChart } from '@/lib/home-hero-ranking';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 export const dynamic = 'force-dynamic';
 export async function GET(req: NextRequest) {
   if (!(await authorized(req))) return new Response(null, { status: 403 });
@@ -18,7 +20,7 @@ export async function GET(req: NextRequest) {
       ...doc,
       chart: {day:chart.day, preview:chart.preview, published:chart.published},
       revision: digest(JSON.stringify(doc)),
-      tmdb: !!(await getConfig()).SiteConfig.TMDBApiKey,
+      tmdb: !!getTmdbKey((await getConfig()).SiteConfig),
     },
     { headers: { 'Cache-Control': 'private, no-store' } }
   );

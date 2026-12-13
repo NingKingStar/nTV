@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { getTMDBCredits } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 export const runtime = 'nodejs';
 
@@ -32,7 +33,7 @@ export async function GET(request: NextRequest) {
     }
 
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig.TMDBReverseProxy;
 
@@ -59,10 +60,9 @@ export async function GET(request: NextRequest) {
     }
 
     return NextResponse.json(response.credits);
-  } catch (error) {
-    console.error('TMDB演职人员信息获取失败:', error);
+  } catch {
     return NextResponse.json(
-      { error: '获取演职人员信息失败', details: (error as Error).message },
+      { error: '获取演职人员信息失败' },
       { status: 500 }
     );
   }

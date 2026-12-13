@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
 import { getTMDBUpcomingContent } from '@/lib/tmdb.client';
+import { getTmdbKey } from '@/lib/tmdb-credentials';
 
 // 内存缓存对象
 interface CacheItem {
@@ -27,7 +28,7 @@ export async function GET(request: NextRequest) {
 
     // 缓存不存在或已过期，获取新数据
     const config = await getConfig();
-    const tmdbApiKey = config.SiteConfig?.TMDBApiKey;
+    const tmdbApiKey = getTmdbKey(config.SiteConfig);
     const tmdbProxy = config.SiteConfig?.TMDBProxy;
     const tmdbReverseProxy = config.SiteConfig?.TMDBReverseProxy;
 
@@ -59,8 +60,7 @@ export async function GET(request: NextRequest) {
       data: result.list,
       cached: false,
     });
-  } catch (error) {
-    console.error('获取TMDB即将上映数据失败:', error);
+  } catch {
     return NextResponse.json(
       { code: 500, message: '服务器内部错误' },
       { status: 500 }

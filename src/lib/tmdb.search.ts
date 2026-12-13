@@ -1,39 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { safeFetch } from './safe-http';
-
 import { getNextApiKey } from './tmdb.client';
-import { getTmdbImageBaseUrl } from './tmdb-image-base';
-
-// TMDB API 默认 Base URL（不包含 /3/，由程序拼接）
-const DEFAULT_TMDB_BASE_URL = 'https://api.themoviedb.org';
-
-/**
- * 检测是否在 Cloudflare 环境中运行
- */
-function isCloudflareEnvironment(): boolean {
-  return process.env.CF_PAGES === '1' || process.env.BUILD_TARGET === 'cloudflare';
-}
-
-/**
- * 统一的 fetch 函数，根据环境选择使用 node-fetch 或原生 fetch
- */
-async function universalFetch(url: string, proxy?: string): Promise<Response> {
-  const isCloudflare = isCloudflareEnvironment();
-
-  if (isCloudflare) {
-    // Cloudflare 环境：使用原生 fetch，忽略 proxy 参数
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(15000),
-    });
-    return response as unknown as Response;
-  } else {
-    // Node.js 环境：使用 node-fetch（safeFetch），支持 proxy
-    const signal = proxy ? AbortSignal.timeout(30000) : AbortSignal.timeout(15000);
-
-    return safeFetch(url, { signal }, proxy) as unknown as Response;
-  }
-}
+import { tmdbRequest } from './tmdb-request';
 
 export interface TMDBSearchResult {
   id: number;
@@ -70,9 +38,8 @@ export async function searchTMDB(
       return { code: 400, result: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
     // 使用 multi search 同时搜索电影和电视剧
-    let url = `${baseUrl}/3/search/multi?api_key=${actualKey}&language=zh-CN&query=${encodeURIComponent(query)}&page=1`;
+    let url = `/3/search/multi?language=zh-CN&query=${encodeURIComponent(query)}&page=1`;
 
     // 如果提供了年份，添加到搜索参数中
     if (year) {
@@ -80,14 +47,14 @@ export async function searchTMDB(
     }
 
     // 使用统一的 fetch 函数
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB 搜索失败:', response.status, response.statusText);
+      console.error('TMDB 搜索失败:', response.status);
       return { code: response.status, result: null };
     }
 
-    const data: TMDBSearchResponse = await response.json() as TMDBSearchResponse;
+    const data: TMDBSearchResponse = response.data as TMDBSearchResponse;
 
     // 过滤出电影和电视剧，取第一个结果
     const validResults = data.results.filter(
@@ -102,8 +69,8 @@ export async function searchTMDB(
       code: 200,
       result: validResults[0],
     };
-  } catch (error) {
-    console.error('TMDB 搜索异常:', error);
+  } catch {
+    console.error('TMDB 搜索异常:');
     return { code: 500, result: null };
   }
 }
@@ -150,17 +117,16 @@ export async function getTVSeasons(
       return { code: 400, seasons: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/tv/${tvId}?api_key=${actualKey}&language=zh-CN`;
+    const url = `/3/tv/${tvId}?language=zh-CN`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB 获取电视剧详情失败:', response.status, response.statusText);
+      console.error('TMDB 获取电视剧详情失败:', response.status);
       return { code: response.status, seasons: null };
     }
 
-    const data: TMDBTVDetails = await response.json() as TMDBTVDetails;
+    const data: TMDBTVDetails = response.data as TMDBTVDetails;
 
     // 过滤掉特殊季度（如 Season 0 通常是特别篇）
     const validSeasons = data.seasons.filter((season) => season.season_number > 0);
@@ -169,8 +135,8 @@ export async function getTVSeasons(
       code: 200,
       seasons: validSeasons,
     };
-  } catch (error) {
-    console.error('TMDB 获取季度列表异常:', error);
+  } catch {
+    console.error('TMDB 获取季度列表异常:');
     return { code: 500, seasons: null };
   }
 }
@@ -191,24 +157,23 @@ export async function getTVSeasonDetails(
       return { code: 400, season: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/tv/${tvId}/season/${seasonNumber}?api_key=${actualKey}&language=zh-CN`;
+    const url = `/3/tv/${tvId}/season/${seasonNumber}?language=zh-CN`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB 获取季度详情失败:', response.status, response.statusText);
+      console.error('TMDB 获取季度详情失败:', response.status);
       return { code: response.status, season: null };
     }
 
-    const data: TMDBSeasonInfo = await response.json() as TMDBSeasonInfo;
+    const data: TMDBSeasonInfo = response.data as TMDBSeasonInfo;
 
     return {
       code: 200,
       season: data,
     };
-  } catch (error) {
-    console.error('TMDB 获取季度详情异常:', error);
+  } catch {
+    console.error('TMDB 获取季度详情异常:');
     return { code: 500, season: null };
   }
 }
@@ -242,17 +207,16 @@ export async function getTVEpisodeImages(
       return { code: 400, stills: null };
     }
 
-    const baseUrl = reverseProxyBaseUrl || DEFAULT_TMDB_BASE_URL;
-    const url = `${baseUrl}/3/tv/${tvId}/season/${seasonNumber}/episode/${episodeNumber}/images?api_key=${actualKey}`;
+    const url = `/3/tv/${tvId}/season/${seasonNumber}/episode/${episodeNumber}/images`;
 
-    const response = await universalFetch(url, proxy);
+    const response = await tmdbRequest(url, actualKey, proxy, reverseProxyBaseUrl);
 
     if (!response.ok) {
-      console.error('TMDB 获取集数剧照失败:', response.status, response.statusText);
+      console.error('TMDB 获取集数剧照失败:', response.status);
       return { code: response.status, stills: null };
     }
 
-    const data = (await response.json()) as { stills?: TMDBEpisodeStill[] };
+    const data = (response.data) as { stills?: TMDBEpisodeStill[] };
 
     const stills = (data.stills || []).sort((a, b) => {
       const voteDiff = (b.vote_average || 0) - (a.vote_average || 0);
@@ -264,26 +228,8 @@ export async function getTVEpisodeImages(
       code: 200,
       stills,
     };
-  } catch (error) {
-    console.error('TMDB 获取集数剧照异常:', error);
+  } catch {
+    console.error('TMDB 获取集数剧照异常:');
     return { code: 500, stills: null };
   }
-}
-
-/**
- * 获取 TMDB 图片完整 URL
- */
-export function getTMDBImageUrl(
-  path: string | null,
-  size = 'w500'
-): string {
-  if (!path) return '';
-
-  // 如果已经是完整的 URL (http:// 或 https://),直接返回
-  if (path.startsWith('http://') || path.startsWith('https://')) {
-    return path;
-  }
-
-  const baseUrl = getTmdbImageBaseUrl();
-  return `${baseUrl}/t/p/${size}${path}`;
 }

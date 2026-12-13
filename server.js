@@ -1,4 +1,5 @@
-// Next.js 自定义服务器 + Socket.IO
+// Next.js 自定义服务器 + Socket.IO。由 Node 直接以 CommonJS 加载。
+/* eslint-disable @typescript-eslint/no-var-requires */
 const { createServer } = require('http');
 const { parse } = require('url');
 const next = require('next');
@@ -40,6 +41,13 @@ ensureSQLiteReady();
 const dev = process.env.NODE_ENV !== 'production';
 const hostname = process.env.HOSTNAME || '0.0.0.0';
 const port = parseInt(process.env.PORT || '3000', 10);
+
+const privateRooms = process.env.NTV_PRIVATE_ROOMS === 'true' &&
+  process.env.NEXT_PUBLIC_STORAGE_TYPE === 'redis' &&
+  process.env.WATCH_ROOM_ENABLED === 'true' &&
+  (process.env.WATCH_ROOM_SERVER_TYPE || 'internal') === 'internal';
+if (privateRooms) process.env.NTV_ROOM_SIGNING_SECRET = require('node:crypto').randomBytes(32).toString('hex');
+else delete process.env.NTV_ROOM_SIGNING_SECRET;
 
 const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
@@ -689,12 +697,16 @@ function parseSocketAuth(socket) {
   let decoded = raw;
   try {
     decoded = decodeURIComponent(decoded);
-  } catch {}
+  } catch {
+    // A raw cookie can already be JSON.
+  }
 
   if (decoded.includes('%')) {
     try {
       decoded = decodeURIComponent(decoded);
-    } catch {}
+    } catch {
+      // Keep the once-decoded value for JSON validation.
+    }
   }
 
   try {
@@ -762,9 +774,13 @@ app.prepare().then(async () => {
   const httpServer = createServer(async (req, res) => {
     try {
       const parsedUrl = parse(req.url, true);
+      if (!io && /^\/socket\.io(?:\/|$)/.test(parsedUrl.pathname || '')) {
+        res.writeHead(404, { 'Cache-Control': 'no-store' }).end();
+        return;
+      }
       await handle(req, res, parsedUrl);
     } catch (err) {
-      console.error('Error occurred handling', req.url, err);
+      console.error('Request failed', err.name);
       res.statusCode = 500;
       res.end('Internal server error');
     }
@@ -772,7 +788,6 @@ app.prepare().then(async () => {
 
   // 读取观影室配置
   const watchRoomConfig = await getWatchRoomConfig();
-  console.log('[WatchRoom] Config:', watchRoomConfig);
 
   let watchRoomServer = null;
   let tvRemoteServer = null;
@@ -780,7 +795,9 @@ app.prepare().then(async () => {
 
   const tvModeEnabled = isTVModeEnabled();
   const shouldStartInternalWatchRoom =
-    watchRoomConfig.enabled && watchRoomConfig.serverType === 'internal';
+    watchRoomConfig.enabled && watchRoomConfig.serverType === 'internal' &&
+    // An explicit nTV setting can never fall back to the legacy public server.
+    (privateRooms || process.env.NTV_PRIVATE_ROOMS === undefined);
 
   if (tvModeEnabled || shouldStartInternalWatchRoom) {
     io = new Server(httpServer, {
@@ -801,7 +818,8 @@ app.prepare().then(async () => {
 
   if (shouldStartInternalWatchRoom && io) {
     // 初始化观影室服务器
-    watchRoomServer = new WatchRoomServer(io);
+    if (privateRooms) require('./src/lib/private-rooms.js')(io, process.env.NTV_ROOM_SIGNING_SECRET);
+    else watchRoomServer = new WatchRoomServer(io);
     console.log('[WatchRoom] Socket.IO server initialized');
   } else {
     if (!watchRoomConfig.enabled) {
@@ -816,7 +834,7 @@ app.prepare().then(async () => {
       console.error(err);
       process.exit(1);
     })
-    .listen(port, () => {
+    .listen(port, process.env.NTV_BIND_ADDRESS || '0.0.0.0', () => {
       console.log(`> Ready on http://${hostname}:${port}`);
       if (io) {
         console.log(`> Socket.IO ready on ws://${hostname}:${port}`);

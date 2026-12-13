@@ -10,11 +10,14 @@ import {
 } from './cc0-catalog';
 import { getAvailableApiSites, getConfig } from './config';
 import { doubanRecommendationUrl, fetchDoubanData } from './douban';
+import { letteredCover } from './hero-lettering';
+import { tmdbCover } from './hero-tmdb';
 import { digest, heroDir, readHero } from './home-hero';
 import type { HeroItem } from './home-hero.types';
 import { heroPreflight } from './home-hero-preflight';
 import { parseJsonLosslessIntegers } from './json';
 import { publicImageUrl } from './public-work';
+import { getTmdbKey } from './tmdb-credentials';
 import { fetchWikidataWork } from './wikidata-works';
 import { yellowWords } from './yellow';
 
@@ -268,41 +271,6 @@ async function lookup(url: URL) {
   return result.text();
 }
 
-const images = new Map<string, { cover: string; expires: number }>();
-async function findCover(rank: Rank, year: string, apiKey: string) {
-  const key = rank.key + ':' + year;
-  const cached = images.get(key);
-  if (cached && cached.expires > Date.now()) return cached.cover;
-  const search = new URL('https://api.themoviedb.org/3/search/' + rank.kind);
-  search.search = new URLSearchParams({
-    api_key: apiKey,
-    query: rank.title,
-    language: 'zh-CN',
-    [rank.kind === 'tv' ? 'first_air_date_year' : 'year']: year,
-  }).toString();
-  const { results } = JSON.parse(await lookup(search)) as {
-    results: Array<{
-      title?: string;
-      name?: string;
-      release_date?: string;
-      first_air_date?: string;
-      backdrop_path?: string;
-    }>;
-  };
-  const matching = results.filter(
-    (row) =>
-      normalizeHeroTitle(row.title || row.name || '') ===
-        normalizeHeroTitle(rank.title) &&
-      (row.release_date || row.first_air_date || '').slice(0, 4) === year
-  );
-  const image = matching.length === 1 ? matching[0].backdrop_path : undefined;
-  if (!image || !/^\/[\w.-]+\.(jpg|png|webp)$/i.test(image)) return '';
-  const cover = 'https://image.tmdb.org/t/p/w1280' + image;
-  if (images.size >= 512) images.clear();
-  images.set(key, { cover, expires: Date.now() + 12 * 3600000 });
-  return cover;
-}
-
 let refreshing: Promise<void> | undefined;
 export function refreshHeroChart() {
   if (!refreshing)
@@ -430,7 +398,15 @@ async function refresh() {
     allowed.has(site.key)
   );
   const config = await getConfig();
-  const apiKey = config.SiteConfig.TMDBApiKey;
+  const apiKey = process.env.HOME_HERO_IMAGE_HOSTS?.toLowerCase()
+    .split(',')
+    .some((host) => host.trim() === 'image.tmdb.org')
+    ? getTmdbKey(config.SiteConfig)
+        .split(',')
+        .map((key) => key.trim())
+        .find(Boolean)
+    : undefined;
+  let metadataBudget = 12;
   if (!sites.length) return;
   const [
     movies,
@@ -599,7 +575,7 @@ async function refresh() {
     )
     .map((rank) => {
       const year =
-        (preflight && Number(rank.year)) ||
+        Number(rank.year) ||
         Math.max(
           ...(catalog.get(normalizeHeroTitle(rank.title)) || []).map((entry) =>
             Number(entry.row.vod_year)
@@ -619,9 +595,10 @@ async function refresh() {
         const years = new Set(eligible.map(({ row }) => String(row.vod_year)));
         if (years.size !== 1) return;
         const year = String(eligible[0].row.vod_year);
-        const cover = apiKey
-          ? await findCover(rank, year, apiKey).catch(() => '')
-          : '';
+        const cover =
+          apiKey && metadataBudget-- > 0
+            ? await tmdbCover(rank, year, apiKey).catch(() => undefined)
+            : undefined;
         // Targeted CMS searches finish out of order. Keep configured source
         // priority for both the first attempt and the exact-work fallback.
         if (preflight)
@@ -632,7 +609,7 @@ async function refresh() {
           );
         const choices = eligible.flatMap(({ row, source }): Suggestion[] => {
           const fallback = publicImageUrl(row.vod_pic);
-          if (!cover && !fallback) return [];
+
           return [
             {
               item: {
@@ -640,8 +617,8 @@ async function refresh() {
                 year,
                 source,
                 id: String(row.vod_id),
-                cover_url: preflight ? fallback : cover || fallback,
-                image_fit: cover && !preflight ? 'backdrop' : 'poster',
+                cover_url: fallback,
+                image_fit: 'poster',
                 kind:
                   rank.anime ||
                   animeWorks.has(
@@ -667,32 +644,46 @@ async function refresh() {
       const { choices, cover } = candidate;
       const key = identity(choices[0].item);
       if (occupied.has(key)) continue;
-      if (preflight) {
-        const urls = choices.flatMap((row) =>
-          row.item.cover_url
-            ? [{ row, href: row.item.cover_url, poster: true }]
-            : []
+      const urls = choices.flatMap((row) =>
+        row.item.cover_url
+          ? [{ row, href: row.item.cover_url, poster: true }]
+          : []
+      );
+      if (cover) urls.unshift({ row: choices[0], ...cover });
+      const selected = await preflight?.(
+        urls,
+        remoteSlots,
+        workKey(choices[0].item)
+      );
+      if (!selected) {
+        const row = choices[0];
+        const prior = publicSnapshot.published.find(
+          (old) =>
+            workKey(old) === workKey(row.item) && sourceKeys.has(old.source)
         );
-        if (cover)
-          urls.unshift({ row: choices[0], href: cover, poster: false });
-        const selected = await preflight(
-          urls,
-          remoteSlots,
-          workKey(choices[0].item)
-        );
-        if (!selected) continue;
-        const { row, poster } = selected.choice;
+        const keepImage = prior && (await intactCover(prior));
         preview.push({
           ...row,
           item: {
             ...row.item,
-            cover_url: selected.cover,
-            image_fit: poster ? 'poster' : 'backdrop',
+            cover_url: keepImage
+              ? prior.cover_url
+              : await letteredCover(row.item),
+            image_fit: keepImage ? prior.image_fit : 'backdrop',
           },
         });
-      } else {
-        preview.push(...choices);
+        occupied.add(key);
+        continue;
       }
+      const { row, poster } = selected.choice;
+      preview.push({
+        ...row,
+        item: {
+          ...row.item,
+          cover_url: selected.cover,
+          image_fit: poster ? 'poster' : 'backdrop',
+        },
+      });
       occupied.add(key);
     }
   }
@@ -720,57 +711,58 @@ async function refresh() {
     );
     const retained: HeroItem[] = [];
     let changes = 2;
-    if (preflight) {
-      // Rotation keeps old objects by title. Refresh the artwork in place only
-      // for the same year, and never carry an unchecked remote URL forward.
-      for (const item of current.slice(0, limit)) {
-        const fresh = preview.find(
-          ({ item: next }) =>
-            identity(item) === identity(next) &&
-            item.year === next.year &&
-            keep(next)
-        );
-        if (fresh) {
-          retained.push(fresh.item);
-          continue;
-        }
-        // A different year is an incoming work and consumes a rotation slot.
-        const remake = preferred.find(
-          (next) => identity(next) === identity(item)
-        );
-        if (remake && changes) {
-          retained.push(remake);
-          changes--;
-          continue;
-        }
-        if (await intactCover(item)) {
-          retained.push(item);
-          continue;
-        }
-        const href = publicImageUrl(item.cover_url);
-        if (!href) continue;
-        const migrated = await preflight(
-          [{ href, poster: item.image_fit === 'poster' }],
-          0,
-          workKey(item)
-        );
-        if (migrated) retained.push({ ...item, cover_url: migrated.cover });
+    // Rotation keeps old objects by title. Refresh the artwork in place only
+    // for the same year, and never carry an unchecked remote URL forward.
+    for (const item of current.slice(0, limit)) {
+      const fresh = preview.find(
+        ({ item: next }) =>
+          identity(item) === identity(next) &&
+          item.year === next.year &&
+          keep(next)
+      );
+      if (fresh) {
+        retained.push(fresh.item);
+        continue;
       }
+      // A different year is an incoming work and consumes a rotation slot.
+      const remake = preferred.find(
+        (next) => identity(next) === identity(item)
+      );
+      if (remake && changes) {
+        retained.push(remake);
+        changes--;
+        continue;
+      }
+      if (await intactCover(item)) {
+        retained.push(item);
+        continue;
+      }
+      const href = publicImageUrl(item.cover_url);
+      if (!preflight || !href) {
+        retained.push({
+          ...item,
+          cover_url: await letteredCover(item),
+          image_fit: 'backdrop',
+        });
+        continue;
+      }
+      const migrated = await preflight(
+        [{ href, poster: item.image_fit === 'poster' }],
+        0,
+        workKey(item)
+      );
+      if (migrated) retained.push({ ...item, cover_url: migrated.cover });
     }
     snapshot.published = rotateChart(
-      preflight ? retained : current,
+      retained,
       preferred,
       limit,
-      !!publicSnapshot.publishedDay || (!!preflight && current.length > 0),
+      !!publicSnapshot.publishedDay || current.length > 0,
       changes
     );
     // A partial preflight must not shrink a visible chart, including on
     // migration from remote URLs. Leave the day unchanged so cron can retry.
-    if (
-      preflight &&
-      snapshot.published.length < Math.min(current.length, limit)
-    )
-      return;
+    if (snapshot.published.length < Math.min(current.length, limit)) return;
     snapshot.publishedDay = day;
   }
   await writeSnapshot(snapshotPath(), snapshot);

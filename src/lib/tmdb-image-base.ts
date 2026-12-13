@@ -36,3 +36,9 @@ export function getTmdbImageBaseUrl(): string {
 
   return serverTmdbImageBaseUrl || DEFAULT_TMDB_IMAGE_BASE_URL;
 }
+
+export function getTMDBImageUrl(path: string | null, size = 'w500'): string {
+  if (!path) return '';
+  if (path.startsWith('http://') || path.startsWith('https://')) return path;
+  return getTmdbImageBaseUrl() + '/t/p/' + size + path;
+}
