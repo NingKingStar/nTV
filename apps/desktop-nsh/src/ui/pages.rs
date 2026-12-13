@@ -7219,7 +7219,7 @@ fn about_section() -> AnyElement {
 fn update_controls() -> AnyElement {
     let busy = signal(false);
     let status = signal(String::new());
-    let version = signal(None::<String>);
+    let offer = signal(None::<nsh_updater::Available>);
     view()
         .gap(px(8.0))
         .child(button("Windows 下载页", Btn::Secondary, || {
@@ -7234,7 +7234,7 @@ fn update_controls() -> AnyElement {
                 move || busy.get(),
                 move || {
                     busy.set(true);
-                    version.set(None);
+                    offer.set(None);
                     status.set("正在验证更新清单…".into());
                     spawn(async move {
                         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -7246,7 +7246,7 @@ fn update_controls() -> AnyElement {
                         match outcome {
                             Ok(Ok(Some(asset))) => {
                                 status.set(format!("可安装 {}", asset.version));
-                                version.set(Some(asset.version));
+                                offer.set(Some(asset));
                             }
                             Ok(Ok(None)) => status.set("当前已是最新版本".into()),
                             Ok(Err(error)) => status.set(format!("无法检查更新：{error}")),
@@ -7257,7 +7257,7 @@ fn update_controls() -> AnyElement {
             )
         }))
         .child(dynamic(move || {
-            let Some(next) = version.get() else {
+            let Some(next) = offer.get() else {
                 return view().into_element();
             };
             button_enabled(
@@ -7277,7 +7277,7 @@ fn update_controls() -> AnyElement {
                         busy.set(false);
                         match outcome {
                             Ok(Ok(path)) => {
-                                version.set(None);
+                                offer.set(None);
                                 status.set(format!(
                                     "新版已安装到 {}。请关闭当前窗口，再打开新版。",
                                     path.display()
@@ -7294,6 +7294,7 @@ fn update_controls() -> AnyElement {
                 },
             )
         }))
+        .child(text("优先使用腾讯云，检查或下载失败时自动切换到 GitHub。").text_color(muted()))
         .child(text(move || status.get()).text_color(muted()))
         .into_element()
 }
